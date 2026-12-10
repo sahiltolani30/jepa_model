@@ -1,0 +1,14 @@
+experiment_name: m0_toy_random
+milestone: M0
+seed: 42
+env:
+  backend: toy
+  env_id: acwl/DeterministicToy-v0
+  grid_size: 5
+  max_steps: 25
+  include_goal: false
+  collect_diagnostics: true
+  action_repeat: 1
+rollout:
+  num_episodes: 5
+  output_dir: runs/m0_toy_random

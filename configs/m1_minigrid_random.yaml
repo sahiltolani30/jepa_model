@@ -1,0 +1,13 @@
+experiment_name: m1_minigrid_random
+milestone: M1
+seed: 42
+env:
+  backend: minigrid
+  env_id: MiniGrid-DoorKey-5x5-v0
+  max_steps: 100
+  include_goal: false
+  collect_diagnostics: false
+  action_repeat: 1
+rollout:
+  num_episodes: 3
+  output_dir: runs/m1_minigrid_random

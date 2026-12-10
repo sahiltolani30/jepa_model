@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://acwl.local/schemas/transition.schema.json",
+  "title": "ACWL Transition Record Metadata",
+  "description": "Metadata schema for a single transition stored alongside compressed binary RGB frame arrays.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "preprocessing_version",
+    "env_id",
+    "episode_id",
+    "step_id",
+    "seed",
+    "obs_frame_id",
+    "next_obs_frame_id",
+    "obs_shape",
+    "obs_dtype",
+    "channel_order",
+    "action_native",
+    "action_token",
+    "action_repeat",
+    "reward",
+    "terminated",
+    "truncated",
+    "goal"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "preprocessing_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "env_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "episode_id": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "step_id": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "seed": {
+      "type": ["integer", "null"]
+    },
+    "obs_frame_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "next_obs_frame_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "obs_shape": {
+      "type": "array",
+      "items": {
+        "type": "integer",
+        "minimum": 1
+      },
+      "minItems": 3,
+      "maxItems": 3
+    },
+    "obs_dtype": {
+      "type": "string",
+      "enum": ["uint8"]
+    },
+    "channel_order": {
+      "type": "string",
+      "enum": ["RGB"]
+    },
+    "action_native": {
+      "type": ["integer", "array"]
+    },
+    "action_token": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "action_repeat": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "reward": {
+      "type": "number"
+    },
+    "terminated": {
+      "type": "boolean"
+    },
+    "truncated": {
+      "type": "boolean"
+    },
+    "goal": {
+      "type": ["string", "null"]
+    }
+  }
+}
