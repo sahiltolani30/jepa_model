@@ -99,15 +99,19 @@ def test_toy_env_deterministic_replay() -> None:
 
 
 def test_toy_adapter_action_repeat_accumulates_reward_and_stops_on_terminal() -> None:
-    adapter = ToyEnvAdapter(grid_size=3, max_steps=10, action_repeat=2)
+    adapter = ToyEnvAdapter(grid_size=3, max_steps=10, action_repeat=3)
     try:
         adapter.reset(seed=0)
-        # On 3x3 grid, wall is (1,1), goal is (2,2). Going right x2 reaches (0,2), then down x2 reaches (2,2).
-        s1 = adapter.step(1)  # right x2 -> (0, 2), reward -0.02
-        assert s1.reward == pytest.approx(-0.02)
+        # On 3x3 grid, wall is (1,1), goal is (2,2).
+        # Going right x3 hits right boundary at (0, 2) on sub-step 2 and stays there on sub-step 3.
+        s1 = adapter.step(1)
+        assert s1.reward == pytest.approx(-0.03)
+        assert s1.action_repeat == 3
         assert not s1.episode_ended
-        s2 = adapter.step(2)  # down x2 -> (2, 2), goal reached on 2nd sub-step -> -0.01 + 1.0
+        # Going down from (0, 2) reaches goal (2, 2) on sub-step 2 of 3 -> actual action_repeat == 2.
+        s2 = adapter.step(2)
         assert s2.reward == pytest.approx(0.99)
+        assert s2.action_repeat == 2
         assert s2.terminated is True
         assert s2.truncated is False
     finally:

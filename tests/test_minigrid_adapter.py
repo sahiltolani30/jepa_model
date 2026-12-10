@@ -12,7 +12,7 @@ import pytest
 from acwl.config import EnvConfig, ExperimentConfig, RolloutConfig
 from acwl.data.collector import run_rollout_from_config
 from acwl.data.storage import EpisodeReplayStore
-from acwl.envs.minigrid_env import MiniGridPixelAdapter
+from acwl.envs import CapturePreResetWrapper, MiniGridPixelAdapter
 
 
 def test_minigrid_pixel_adapter_rgb_and_runtime_action_mapping() -> None:
@@ -89,17 +89,12 @@ class _ReducedActionWrapper(gym.ActionWrapper[Any, int]):
 def test_minigrid_adapter_queries_wrapped_action_space_dynamically() -> None:
     base_env = gym.make("MiniGrid-DoorKey-5x5-v0", render_mode="rgb_array")
     wrapped = _ReducedActionWrapper(base_env)
-    # Bypass MiniGridPixelAdapter.__init__ gym.make by injecting wrapped env via subclass helper
-    adapter = object.__new__(MiniGridPixelAdapter)
-    from acwl.envs.base import GymnasiumPixelAdapter
-
-    GymnasiumPixelAdapter.__init__(
-        adapter,
-        wrapped,
+    adapter = MiniGridPixelAdapter(
         env_id="MiniGrid-DoorKey-5x5-v0-reduced",
         include_goal=False,
         collect_diagnostics=False,
         action_repeat=1,
+        env=wrapped,
     )
     try:
         assert adapter.action_space_spec.n == 3
@@ -109,6 +104,159 @@ def test_minigrid_adapter_queries_wrapped_action_space_dynamically() -> None:
         assert res.observation.rgb.dtype == np.uint8
         step = adapter.step(2)
         assert step.observation.step_id == 1
+    finally:
+        adapter.close()
+
+
+def test_minigrid_terminal_goal_reached_returns_terminated_and_positive_reward() -> None:
+    adapter = MiniGridPixelAdapter(
+        env_id="MiniGrid-Empty-5x5-v0",
+        max_steps=20,
+        include_goal=False,
+        collect_diagnostics=True,
+    )
+    try:
+        adapter.reset(seed=0, episode_id=0)
+        # MiniGrid-Empty-5x5-v0 starts at (1, 1) facing right; goal is at (3, 3).
+        # forward (2), forward (2), right (1), forward (2), forward (2) reaches (3, 3).
+        actions = [2, 2, 1, 2, 2]
+        last_step = None
+        for idx, act in enumerate(actions):
+            last_step = adapter.step(act)
+            if idx < len(actions) - 1:
+                assert last_step.terminated is False
+                assert last_step.truncated is False
+
+        assert last_step is not None
+        assert last_step.terminated is True
+        assert last_step.truncated is False
+        assert last_step.episode_ended is True
+        assert last_step.reward > 0.0
+        assert last_step.diagnostics is not None
+        assert last_step.diagnostics.state_vector is not None
+        assert tuple(int(v) for v in last_step.diagnostics.state_vector[:2]) == (3, 3)
+    finally:
+        adapter.close()
+
+
+class _SameStepAutoresetWrapper(gym.Wrapper[Any, Any, Any, Any]):
+    """Simulates a legacy/vector same-step autoreset wrapper calling reset() on done."""
+
+    def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        info_dict = dict(info) if info is not None else {}
+        if terminated or truncated:
+            final_obs = obs
+            final_info = dict(info_dict)
+            reset_obs, reset_info = self.env.reset()
+            out_info = dict(reset_info) if reset_info is not None else {}
+            out_info["final_observation"] = final_obs
+            out_info["final_info"] = final_info
+            return reset_obs, float(reward), bool(terminated), bool(truncated), out_info
+        return obs, float(reward), bool(terminated), bool(truncated), info_dict
+
+
+def test_minigrid_same_step_autoreset_with_capture_wrapper_preserves_final_frame() -> None:
+    ref_adapter = MiniGridPixelAdapter(
+        env_id="MiniGrid-Empty-5x5-v0",
+        max_steps=20,
+        collect_diagnostics=True,
+    )
+    wrapped_env = _SameStepAutoresetWrapper(
+        CapturePreResetWrapper(
+            gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=20)
+        )
+    )
+    auto_adapter = MiniGridPixelAdapter(
+        env_id="MiniGrid-Empty-5x5-v0",
+        collect_diagnostics=True,
+        env=wrapped_env,
+    )
+    try:
+        r_ref = ref_adapter.reset(seed=0, episode_id=0)
+        r_auto = auto_adapter.reset(seed=0, episode_id=0)
+        assert np.array_equal(r_ref.observation.rgb, r_auto.observation.rgb)
+
+        for act in [2, 2, 1, 2]:
+            s_ref = ref_adapter.step(act)
+            s_auto = auto_adapter.step(act)
+            assert np.array_equal(s_ref.observation.rgb, s_auto.observation.rgb)
+
+        final_ref = ref_adapter.step(2)
+        final_auto = auto_adapter.step(2)
+        assert final_ref.terminated is True and final_auto.terminated is True
+        assert final_auto.reward == pytest.approx(final_ref.reward)
+        # Must match the pre-reset terminal goal frame, NOT the post-reset initial frame
+        assert np.array_equal(final_auto.observation.rgb, final_ref.observation.rgb)
+        assert not np.array_equal(final_auto.observation.rgb, r_auto.observation.rgb)
+        assert final_auto.diagnostics is not None
+        assert final_ref.diagnostics is not None
+        assert np.allclose(
+            final_auto.diagnostics.state_vector,
+            final_ref.diagnostics.state_vector,
+        )
+        assert final_auto.diagnostics.object_annotations == final_ref.diagnostics.object_annotations
+    finally:
+        ref_adapter.close()
+        auto_adapter.close()
+
+
+def test_minigrid_same_step_autoreset_without_capture_wrapper_fails_loudly() -> None:
+    wrapped_env = _SameStepAutoresetWrapper(
+        gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=2)
+    )
+    adapter = MiniGridPixelAdapter(
+        env_id="MiniGrid-Empty-5x5-v0",
+        collect_diagnostics=False,
+        env=wrapped_env,
+    )
+    try:
+        adapter.reset(seed=0, episode_id=0)
+        step1 = adapter.step(1)
+        assert not step1.episode_ended
+        with pytest.raises(RuntimeError, match="Same-step autoreset detected"):
+            adapter.step(1)
+    finally:
+        adapter.close()
+
+
+def test_minigrid_deterministic_seeded_runs() -> None:
+    actions = [1, 2, 0, 2, 1, 2]
+    a1 = MiniGridPixelAdapter(env_id="MiniGrid-DoorKey-5x5-v0", max_steps=12)
+    a2 = MiniGridPixelAdapter(env_id="MiniGrid-DoorKey-5x5-v0", max_steps=12)
+    try:
+        r1 = a1.reset(seed=77, episode_id=0)
+        r2 = a2.reset(seed=77, episode_id=0)
+        assert r1.observation.rgb.tobytes() == r2.observation.rgb.tobytes()
+        for act in actions:
+            s1 = a1.step(act)
+            s2 = a2.step(act)
+            assert s1.observation.rgb.tobytes() == s2.observation.rgb.tobytes()
+            assert s1.reward == s2.reward
+            assert s1.terminated == s2.terminated
+            assert s1.truncated == s2.truncated
+            assert s1.action_repeat == s2.action_repeat
+    finally:
+        a1.close()
+        a2.close()
+
+
+def test_minigrid_action_repeat_early_end_records_actual_substeps() -> None:
+    adapter = MiniGridPixelAdapter(
+        env_id="MiniGrid-Empty-5x5-v0",
+        max_steps=4,
+        action_repeat=3,
+    )
+    try:
+        adapter.reset(seed=0, episode_id=0)
+        s1 = adapter.step(1)  # executes 3 sub-steps (step 1..3)
+        assert s1.action_repeat == 3
+        assert not s1.episode_ended
+
+        s2 = adapter.step(1)  # truncates on 1st sub-step (step 4 == max_steps)
+        assert s2.truncated is True
+        assert s2.terminated is False
+        assert s2.action_repeat == 1
     finally:
         adapter.close()
 

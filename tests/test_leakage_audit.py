@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
+import gymnasium as gym
 import numpy as np
 import pytest
 
 from acwl.agents import RandomAgent
-from acwl.contracts.types import EnvStep, PrivilegedDiagnostics
+from acwl.contracts.types import AgentObservation, EnvStep, PrivilegedDiagnostics
 from acwl.contracts.validation import (
     ALLOWED_OBSERVATION_FIELDS,
     FORBIDDEN_PRIVILEGED_KEYS,
@@ -109,15 +111,100 @@ def test_random_agent_rejects_privileged_types_and_ignores_episode_metadata() ->
         with pytest.raises(TypeError):
             agent_a.act({"image": np.zeros((7, 7, 3)), "direction": 0})  # type: ignore[arg-type]
 
-        # Changing episode_id/step_id metadata must not alter model inputs
-        assert (
-            reset_res.observation.to_model_input()["rgb"].tobytes()
-            == reset_res.observation.to_model_input()["rgb"].tobytes()
+        # Changing env_id/episode_id/step_id metadata must not alter model inputs or agent outputs
+        obs_a = AgentObservation(
+            rgb=reset_res.observation.rgb,
+            env_id="env-alpha",
+            episode_id=0,
+            step_id=0,
+            goal="reach goal",
         )
+        obs_b = AgentObservation(
+            rgb=reset_res.observation.rgb,
+            env_id="env-beta",
+            episode_id=42,
+            step_id=17,
+            goal="reach goal",
+        )
+        assert (
+            obs_a.to_model_input(include_goal=False)["rgb"].tobytes()
+            == obs_b.to_model_input(include_goal=False)["rgb"].tobytes()
+        )
+        assert obs_a.to_model_input(include_goal=True)["goal"] == obs_b.to_model_input(
+            include_goal=True
+        )["goal"]
         assert isinstance(step_res, EnvStep)
-        assert agent_a.act(reset_res.observation) == agent_b.act(reset_res.observation)
+        assert agent_a.act(obs_a) == agent_b.act(obs_b)
     finally:
         adapter.close()
+
+
+class _MutateMiniGridPayloadWrapper(gym.Wrapper[Any, Any, Any, Any]):
+    """Mutates MiniGrid raw_obs['image'], raw_obs['direction'], and info in-place."""
+
+    def _corrupt(self, obs: Any, info: Any) -> tuple[Any, dict[str, Any]]:
+        if isinstance(obs, dict):
+            if isinstance(obs.get("image"), np.ndarray):
+                obs["image"][:] = 255
+            obs["direction"] = 3
+        info_dict = dict(info) if info is not None else {}
+        info_dict["image"] = np.full((7, 7, 3), 255, dtype=np.uint8)
+        info_dict["direction"] = 3
+        info_dict["state_vector"] = np.array([99.0, 99.0, 3.0], dtype=np.float32)
+        return obs, info_dict
+
+    def reset(
+        self,
+        *,
+        seed: int | None = None,
+        options: dict[str, Any] | None = None,
+    ) -> tuple[Any, dict[str, Any]]:
+        obs, info = self.env.reset(seed=seed, options=options)
+        return self._corrupt(obs, info)
+
+    def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        corrupted_obs, corrupted_info = self._corrupt(obs, info)
+        return corrupted_obs, float(reward), bool(terminated), bool(truncated), corrupted_info
+
+
+def test_minigrid_raw_obs_image_direction_info_mutation_invariance() -> None:
+    clean_adapter = MiniGridPixelAdapter(
+        env_id="MiniGrid-DoorKey-5x5-v0",
+        max_steps=10,
+        include_goal=False,
+        collect_diagnostics=False,
+    )
+    mutated_adapter = MiniGridPixelAdapter(
+        env_id="MiniGrid-DoorKey-5x5-v0",
+        max_steps=10,
+        include_goal=False,
+        collect_diagnostics=True,
+        env=_MutateMiniGridPayloadWrapper(
+            gym.make("MiniGrid-DoorKey-5x5-v0", render_mode="rgb_array", max_steps=10)
+        ),
+    )
+    try:
+        r_clean = clean_adapter.reset(seed=31, episode_id=0)
+        r_mut = mutated_adapter.reset(seed=31, episode_id=0)
+        assert_no_privileged_leakage(r_mut.observation, include_goal=False)
+        assert (
+            r_clean.observation.to_model_input()["rgb"].tobytes()
+            == r_mut.observation.to_model_input()["rgb"].tobytes()
+        )
+        assert r_mut.diagnostics is not None
+
+        for act in [1, 2, 0]:
+            s_clean = clean_adapter.step(act)
+            s_mut = mutated_adapter.step(act)
+            assert_no_privileged_leakage(s_mut.observation, include_goal=False)
+            assert (
+                s_clean.observation.to_model_input()["rgb"].tobytes()
+                == s_mut.observation.to_model_input()["rgb"].tobytes()
+            )
+    finally:
+        clean_adapter.close()
+        mutated_adapter.close()
 
 
 def test_episode_split_and_no_future_observation_access(tmp_path: Path) -> None:

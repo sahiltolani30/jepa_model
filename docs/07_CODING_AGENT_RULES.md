@@ -4,13 +4,17 @@ This file is the operating contract for autonomous coding agents working in this
 
 ## 1. Required reading
 
-Before editing code, read:
+Before editing code, read the existing authoritative documents:
 - `README.md`;
 - `docs/00_PROJECT_BRIEF.md`;
-- `docs/01_ARCHITECTURE.md`;
 - `docs/02_MATHEMATICAL_SPEC.md`;
 - `docs/03_ENVIRONMENT_AND_DATA_CONTRACT.md`;
 - the current milestone in `docs/06_IMPLEMENTATION_PLAN.md`.
+
+Missing / unprovided source documents (do not invent specifications to fill these gaps):
+- `docs/01_ARCHITECTURE.md` (missing/unprovided in this repository; see `README.md` and `docs/06_IMPLEMENTATION_PLAN.md` for current scope);
+- `docs/04_*` (missing/unprovided in this repository);
+- `docs/05_TRAINING_AND_EVALUATION.md` (missing/unprovided in this repository; see `docs/00_PROJECT_BRIEF.md` Sections 3 and 6 and `docs/06_IMPLEMENTATION_PLAN.md` for currently specified evaluation gates).
 
 ## 2. Work in small vertical slices
 
@@ -35,7 +39,7 @@ Before editing code, read:
 ## 4. Scientific integrity
 
 - Never claim a feature works because a class or function exists.
-- Never claim “understanding,” “causal discovery,” “transfer” or “human-like reasoning” without the corresponding held-out test in `docs/05_TRAINING_AND_EVALUATION.md`.
+- Never claim “understanding,” “causal discovery,” “transfer” or “human-like reasoning” without the corresponding held-out evaluation and baselines (note: `docs/05_TRAINING_AND_EVALUATION.md` is missing/unprovided in this repository; follow the falsifiable hypotheses and acceptance criteria in `docs/00_PROJECT_BRIEF.md`, `docs/02_MATHEMATICAL_SPEC.md`, and `docs/06_IMPLEMENTATION_PLAN.md`, and do not invent missing evaluation specs).
 - Do not tune on the final test set.
 - Do not omit a baseline because it performs better.
 - Do not present training loss alone as evidence of performance.

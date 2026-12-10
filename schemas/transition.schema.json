@@ -9,6 +9,7 @@
     "schema_version",
     "preprocessing_version",
     "env_id",
+    "run_id",
     "episode_id",
     "step_id",
     "seed",
@@ -35,6 +36,10 @@
       "minLength": 1
     },
     "env_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "run_id": {
       "type": "string",
       "minLength": 1
     },

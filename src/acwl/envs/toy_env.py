@@ -9,7 +9,7 @@ import numpy as np
 from gymnasium import spaces
 
 from acwl.contracts.types import ActionSpaceSpec, PrivilegedDiagnostics
-from acwl.envs.base import GymnasiumPixelAdapter
+from acwl.envs.base import GymnasiumPixelAdapter, _validate_adapter_int
 
 _ACTION_DELTAS: dict[int, tuple[int, int]] = {
     0: (-1, 0),  # up
@@ -44,12 +44,13 @@ class DeterministicToyEnv(gym.Env[np.ndarray, int]):
         render_mode: str = "rgb_array",
     ) -> None:
         super().__init__()
-        if grid_size < 3:
-            raise ValueError(f"grid_size must be >= 3, got {grid_size}")
-        if max_steps < 1:
-            raise ValueError(f"max_steps must be >= 1, got {max_steps}")
-        if cell_px < 1:
-            raise ValueError(f"cell_px must be >= 1, got {cell_px}")
+        grid_size = _validate_adapter_int(grid_size, "grid_size", min_value=3)
+        max_steps = _validate_adapter_int(max_steps, "max_steps", min_value=1)
+        cell_px = _validate_adapter_int(cell_px, "cell_px", min_value=1)
+        if not isinstance(randomize_goal, bool):
+            raise TypeError(
+                f"randomize_goal must be a bool, got {type(randomize_goal).__name__}"
+            )
         if render_mode != "rgb_array":
             raise ValueError(f"Only render_mode='rgb_array' is supported, got {render_mode}")
 
@@ -171,12 +172,16 @@ class ToyEnvAdapter(GymnasiumPixelAdapter):
         action_repeat: int = 1,
         env: gym.Env[Any, Any] | None = None,
     ) -> None:
-        target_env = env or DeterministicToyEnv(
-            grid_size=grid_size,
-            max_steps=max_steps,
-            cell_px=cell_px,
-            randomize_goal=randomize_goal,
-            render_mode="rgb_array",
+        target_env = (
+            env
+            if env is not None
+            else DeterministicToyEnv(
+                grid_size=grid_size,
+                max_steps=max_steps,
+                cell_px=cell_px,
+                randomize_goal=randomize_goal,
+                render_mode="rgb_array",
+            )
         )
         super().__init__(
             target_env,
@@ -199,9 +204,23 @@ class ToyEnvAdapter(GymnasiumPixelAdapter):
         info: dict[str, Any],
         *,
         is_final_step: bool,
+        outer_info: dict[str, Any] | None = None,
+        autoreset_detected: bool = False,
     ) -> np.ndarray:
+        outer_rgb = outer_info.get("final_rgb") if isinstance(outer_info, dict) else None
+        info_rgb = info.get("final_rgb")
+        if is_final_step:
+            if isinstance(outer_rgb, np.ndarray):
+                return outer_rgb
+            if isinstance(info_rgb, np.ndarray):
+                return info_rgb
         if isinstance(raw_obs, np.ndarray):
             return raw_obs
+        if is_final_step and autoreset_detected:
+            raise RuntimeError(
+                "Same-step autoreset detected in ToyEnvAdapter without 'final_rgb' "
+                "or an RGB 'final_observation'."
+            )
         rendered = self._env.render()
         if not isinstance(rendered, np.ndarray):
             raise TypeError(f"Expected ndarray RGB frame, got {type(rendered).__name__}")
@@ -214,7 +233,45 @@ class ToyEnvAdapter(GymnasiumPixelAdapter):
         self,
         raw_obs: Any,
         info: dict[str, Any],
+        *,
+        is_final_step: bool = False,
+        outer_info: dict[str, Any] | None = None,
+        autoreset_detected: bool = False,
     ) -> PrivilegedDiagnostics | None:
+        if is_final_step:
+            final_diag = (
+                outer_info.get("final_diagnostics")
+                if isinstance(outer_info, dict)
+                else None
+            )
+            if final_diag is None:
+                final_diag = info.get("final_diagnostics")
+            if isinstance(final_diag, PrivilegedDiagnostics):
+                return final_diag
+            if isinstance(final_diag, dict):
+                if isinstance(final_diag.get("privileged"), dict):
+                    priv = final_diag["privileged"]
+                    state_vec = priv.get("state_vector")
+                    return PrivilegedDiagnostics(
+                        state_vector=None
+                        if state_vec is None
+                        else np.array(state_vec, copy=True),
+                        object_annotations=priv.get("object_annotations"),
+                        hidden_rule_id=priv.get("hidden_rule_id"),
+                    )
+                if any(
+                    k in final_diag
+                    for k in ("state_vector", "object_annotations", "hidden_rule_id")
+                ):
+                    state_vec = final_diag.get("state_vector")
+                    return PrivilegedDiagnostics(
+                        state_vector=None
+                        if state_vec is None
+                        else np.array(state_vec, copy=True),
+                        object_annotations=final_diag.get("object_annotations"),
+                        hidden_rule_id=final_diag.get("hidden_rule_id"),
+                    )
+
         priv = info.get("privileged")
         if not isinstance(priv, dict):
             return None

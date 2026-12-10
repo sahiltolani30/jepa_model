@@ -8,8 +8,13 @@ import gymnasium as gym
 import numpy as np
 import pytest
 
-from acwl.config import load_config
-from acwl.contracts.types import ActionSpaceSpec, AgentObservation, TransitionRecord
+from acwl.config import EnvConfig, ExperimentConfig, RolloutConfig, load_config
+from acwl.contracts.types import (
+    ActionSpaceSpec,
+    AgentObservation,
+    EnvStep,
+    TransitionRecord,
+)
 from acwl.contracts.validation import (
     PREPROCESSING_VERSION,
     SCHEMA_VERSION,
@@ -125,3 +130,178 @@ def test_yaml_configs_load_cleanly() -> None:
     assert m0.env.backend == "toy"
     assert m1.milestone == "M1"
     assert m1.env.backend == "minigrid"
+
+
+def test_strict_int_validation_rejects_booleans_across_contracts() -> None:
+    rgb = np.zeros((8, 8, 3), dtype=np.uint8)
+    with pytest.raises(TypeError, match="bool"):
+        AgentObservation(rgb=rgb, env_id="test-v0", episode_id=True, step_id=0)
+    with pytest.raises(TypeError, match="bool"):
+        AgentObservation(rgb=rgb, env_id="test-v0", episode_id=0, step_id=False)
+
+    obs = AgentObservation(rgb=rgb, env_id="test-v0", episode_id=0, step_id=0)
+    with pytest.raises(TypeError, match="bool"):
+        EnvStep(observation=obs, reward=0.0, terminated=False, truncated=False, action_repeat=True)
+    with pytest.raises(ValueError, match="action_repeat"):
+        EnvStep(observation=obs, reward=0.0, terminated=False, truncated=False, action_repeat=0)
+
+    with pytest.raises(TypeError, match="bool"):
+        ActionSpaceSpec(space_type="Discrete", n=True)
+    with pytest.raises(TypeError, match="bool"):
+        ActionSpaceSpec(space_type="Discrete", n=3, start=False)
+
+
+def test_transition_record_strict_validation_and_action_native_variants() -> None:
+    schema = load_transition_schema()
+    frame = np.zeros((8, 8, 3), dtype=np.uint8)
+    other_shape = np.zeros((10, 8, 3), dtype=np.uint8)
+
+    with pytest.raises(ValueError, match="shape"):
+        TransitionRecord(
+            schema_version=SCHEMA_VERSION,
+            preprocessing_version=PREPROCESSING_VERSION,
+            env_id="test-v0",
+            episode_id=0,
+            step_id=0,
+            seed=0,
+            obs_rgb=frame,
+            next_obs_rgb=other_shape,
+            obs_frame_id="f0",
+            next_obs_frame_id="f1",
+            action_native=0,
+            action_token=0,
+            action_repeat=1,
+            reward=0.0,
+            terminated=False,
+            truncated=False,
+        )
+
+    for bad_kwargs in [
+        {"env_id": ""},
+        {"episode_id": -1},
+        {"episode_id": True},
+        {"step_id": -1},
+        {"step_id": False},
+        {"seed": True},
+        {"action_repeat": True},
+        {"action_repeat": 0},
+        {"action_native": True},
+        {"terminated": 1},
+        {"truncated": 0},
+        {"run_id": ""},
+    ]:
+        kwargs: dict[str, object] = {
+            "schema_version": SCHEMA_VERSION,
+            "preprocessing_version": PREPROCESSING_VERSION,
+            "env_id": "test-v0",
+            "episode_id": 0,
+            "step_id": 0,
+            "seed": 42,
+            "obs_rgb": frame,
+            "next_obs_rgb": frame,
+            "obs_frame_id": "f0",
+            "next_obs_frame_id": "f0",
+            "action_native": 1,
+            "action_token": 1,
+            "action_repeat": 1,
+            "reward": 0.0,
+            "terminated": False,
+            "truncated": False,
+        }
+        kwargs.update(bad_kwargs)
+        with pytest.raises((TypeError, ValueError)):
+            TransitionRecord(**kwargs)  # type: ignore[arg-type]
+
+    for native in (1, np.int64(2), [1, 2], np.array([0, 1], dtype=np.int64)):
+        rec = TransitionRecord(
+            schema_version=SCHEMA_VERSION,
+            preprocessing_version=PREPROCESSING_VERSION,
+            env_id="test-v0",
+            episode_id=0,
+            step_id=0,
+            seed=42,
+            obs_rgb=frame,
+            next_obs_rgb=frame,
+            obs_frame_id="f0",
+            next_obs_frame_id="f0",
+            action_native=native,
+            action_token=1,
+            action_repeat=1,
+            reward=0.0,
+            terminated=False,
+            truncated=False,
+            run_id="run_abc",
+        )
+        meta = rec.metadata_dict()
+        assert meta["run_id"] == "run_abc"
+        validate_transition_metadata(meta, schema=schema)
+
+
+def test_config_strict_type_validation_rejects_coercion(tmp_path: Path) -> None:
+    def _write_yaml(name: str, content: str) -> Path:
+        p = tmp_path / name
+        p.write_text(content, encoding="utf-8")
+        return p
+
+    base_env = (
+        "env:\n"
+        "  backend: toy\n"
+        "  env_id: acwl/DeterministicToy-v0\n"
+        "  grid_size: 5\n"
+        "  max_steps: 10\n"
+        "  include_goal: false\n"
+        "  collect_diagnostics: false\n"
+        "  action_repeat: 1\n"
+        "rollout:\n"
+        "  num_episodes: 2\n"
+        "  output_dir: runs/test\n"
+    )
+
+    null_name = _write_yaml(
+        "null_name.yaml",
+        "experiment_name: null\nmilestone: M0\nseed: 42\n" + base_env,
+    )
+    with pytest.raises(TypeError, match="experiment_name"):
+        load_config(null_name)
+
+    bool_seed = _write_yaml(
+        "bool_seed.yaml",
+        "experiment_name: exp\nmilestone: M0\nseed: true\n" + base_env,
+    )
+    with pytest.raises(TypeError, match="seed"):
+        load_config(bool_seed)
+
+    bool_grid = _write_yaml(
+        "bool_grid.yaml",
+        (
+            "experiment_name: exp\nmilestone: M0\nseed: 1\n"
+            "env:\n  backend: toy\n  env_id: test\n  grid_size: true\n"
+            "rollout:\n  num_episodes: 1\n  output_dir: runs/x\n"
+        ),
+    )
+    with pytest.raises(TypeError, match="grid_size"):
+        load_config(bool_grid)
+
+    str_bool_flag = _write_yaml(
+        "str_flag.yaml",
+        (
+            "experiment_name: exp\nmilestone: M0\nseed: 1\n"
+            "env:\n  backend: toy\n  env_id: test\n  include_goal: 'false'\n"
+            "rollout:\n  num_episodes: 1\n  output_dir: runs/x\n"
+        ),
+    )
+    with pytest.raises(TypeError, match="include_goal"):
+        load_config(str_bool_flag)
+
+    with pytest.raises(TypeError, match="action_repeat"):
+        EnvConfig(backend="toy", env_id="test", action_repeat=True)
+    with pytest.raises(TypeError, match="num_episodes"):
+        RolloutConfig(num_episodes=True)
+    with pytest.raises(TypeError, match="seed"):
+        ExperimentConfig(
+            experiment_name="exp",
+            milestone="M0",
+            seed=False,
+            env=EnvConfig(backend="toy", env_id="test"),
+            rollout=RolloutConfig(),
+        )

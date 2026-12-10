@@ -9,7 +9,32 @@ import minigrid  # noqa: F401  # Registers MiniGrid environments with Gymnasium
 import numpy as np
 
 from acwl.contracts.types import ActionSpaceSpec, PrivilegedDiagnostics
-from acwl.envs.base import GymnasiumPixelAdapter
+from acwl.envs.base import GymnasiumPixelAdapter, _validate_adapter_int
+
+
+def _is_rgb_ndarray(value: Any) -> bool:
+    return (
+        isinstance(value, np.ndarray)
+        and value.ndim == 3
+        and value.shape[2] == 3
+        and value.dtype == np.uint8
+    )
+
+
+def _extract_minigrid_annotations(raw_obs: Any) -> list[dict[str, Any]] | None:
+    if isinstance(raw_obs, dict) and isinstance(raw_obs.get("image"), np.ndarray):
+        symbolic = raw_obs["image"]
+        non_empty = np.argwhere(symbolic[:, :, 0] > 1)
+        return [
+            {
+                "local_pos": [int(r), int(c)],
+                "object_id": int(symbolic[r, c, 0]),
+                "color_id": int(symbolic[r, c, 1]),
+                "state_id": int(symbolic[r, c, 2]),
+            }
+            for r, c in non_empty
+        ]
+    return None
 
 
 class MiniGridPixelAdapter(GymnasiumPixelAdapter):
@@ -28,13 +53,19 @@ class MiniGridPixelAdapter(GymnasiumPixelAdapter):
         collect_diagnostics: bool = False,
         action_repeat: int = 1,
         env_kwargs: dict[str, Any] | None = None,
+        env: gym.Env[Any, Any] | None = None,
     ) -> None:
-        kwargs = dict(env_kwargs) if env_kwargs else {}
-        if max_steps is not None:
-            kwargs["max_steps"] = int(max_steps)
-        env = gym.make(env_id, render_mode="rgb_array", **kwargs)
+        if env is not None:
+            target_env = env
+        else:
+            kwargs = dict(env_kwargs) if env_kwargs else {}
+            if max_steps is not None:
+                kwargs["max_steps"] = _validate_adapter_int(
+                    max_steps, "max_steps", min_value=1
+                )
+            target_env = gym.make(env_id, render_mode="rgb_array", **kwargs)
         super().__init__(
-            env,
+            target_env,
             env_id=env_id,
             include_goal=include_goal,
             collect_diagnostics=collect_diagnostics,
@@ -61,9 +92,30 @@ class MiniGridPixelAdapter(GymnasiumPixelAdapter):
         info: dict[str, Any],
         *,
         is_final_step: bool,
+        outer_info: dict[str, Any] | None = None,
+        autoreset_detected: bool = False,
     ) -> np.ndarray:
-        if is_final_step and isinstance(info.get("final_rgb"), np.ndarray):
-            return info["final_rgb"]
+        outer_rgb = outer_info.get("final_rgb") if isinstance(outer_info, dict) else None
+        info_rgb = info.get("final_rgb")
+        if is_final_step and autoreset_detected:
+            if _is_rgb_ndarray(outer_rgb):
+                return outer_rgb
+            if _is_rgb_ndarray(info_rgb):
+                return info_rgb
+            if _is_rgb_ndarray(raw_obs):
+                return raw_obs
+            raise RuntimeError(
+                "Same-step autoreset detected in MiniGridPixelAdapter without 'final_rgb' "
+                "or an RGB 'final_observation'; wrap the inner environment with "
+                "CapturePreResetWrapper to prevent leaking post-reset frames."
+            )
+
+        if is_final_step:
+            if _is_rgb_ndarray(outer_rgb):
+                return outer_rgb
+            if _is_rgb_ndarray(info_rgb):
+                return info_rgb
+
         frame = self._env.render()
         if not isinstance(frame, np.ndarray):
             raise RuntimeError(
@@ -80,14 +132,67 @@ class MiniGridPixelAdapter(GymnasiumPixelAdapter):
         self,
         raw_obs: Any,
         info: dict[str, Any],
+        *,
+        is_final_step: bool = False,
+        outer_info: dict[str, Any] | None = None,
+        autoreset_detected: bool = False,
     ) -> PrivilegedDiagnostics | None:
+        if is_final_step and autoreset_detected:
+            final_diag = (
+                outer_info.get("final_diagnostics")
+                if isinstance(outer_info, dict)
+                else None
+            )
+            if final_diag is None:
+                final_diag = info.get("final_diagnostics")
+            if isinstance(final_diag, PrivilegedDiagnostics):
+                return final_diag
+
+            diag_dict = final_diag if isinstance(final_diag, dict) else {}
+            raw_state_vec = diag_dict.get("state_vector")
+            if raw_state_vec is not None:
+                state_vector: np.ndarray | None = np.array(
+                    raw_state_vec, dtype=np.float32, copy=True
+                )
+            else:
+                agent_pos = diag_dict.get("agent_pos")
+                if agent_pos is None:
+                    agent_pos = info.get("agent_pos")
+                agent_dir = diag_dict.get("agent_dir")
+                if agent_dir is None:
+                    agent_dir = info.get("agent_dir")
+                if agent_dir is None and isinstance(raw_obs, dict):
+                    agent_dir = raw_obs.get("direction")
+
+                state_items: list[float] = []
+                if agent_pos is not None:
+                    state_items.extend([float(agent_pos[0]), float(agent_pos[1])])
+                if agent_dir is not None:
+                    state_items.append(float(agent_dir))
+                state_vector = (
+                    np.array(state_items, dtype=np.float32) if state_items else None
+                )
+
+            annotations = diag_dict.get("object_annotations")
+            if annotations is None:
+                annotations = info.get("object_annotations")
+            if annotations is None:
+                annotations = _extract_minigrid_annotations(raw_obs)
+
+            return PrivilegedDiagnostics(
+                state_vector=state_vector,
+                object_annotations=annotations,
+                hidden_rule_id=diag_dict.get("hidden_rule_id", info.get("hidden_rule_id")),
+                achievement_ids=diag_dict.get("achievement_ids", info.get("achievement_ids")),
+            )
+
         unwrapped = getattr(self._env, "unwrapped", self._env)
         agent_pos = getattr(unwrapped, "agent_pos", None)
         agent_dir = getattr(unwrapped, "agent_dir", None)
         if agent_dir is None and isinstance(raw_obs, dict):
             agent_dir = raw_obs.get("direction")
 
-        state_items: list[float] = []
+        state_items = []
         if agent_pos is not None:
             state_items.extend([float(agent_pos[0]), float(agent_pos[1])])
         if agent_dir is not None:
@@ -95,20 +200,7 @@ class MiniGridPixelAdapter(GymnasiumPixelAdapter):
         state_vector = (
             np.array(state_items, dtype=np.float32) if state_items else None
         )
-
-        annotations: list[dict[str, Any]] | None = None
-        if isinstance(raw_obs, dict) and isinstance(raw_obs.get("image"), np.ndarray):
-            symbolic = raw_obs["image"]
-            non_empty = np.argwhere(symbolic[:, :, 0] > 1)
-            annotations = [
-                {
-                    "local_pos": [int(r), int(c)],
-                    "object_id": int(symbolic[r, c, 0]),
-                    "color_id": int(symbolic[r, c, 1]),
-                    "state_id": int(symbolic[r, c, 2]),
-                }
-                for r, c in non_empty
-            ]
+        annotations = _extract_minigrid_annotations(raw_obs)
 
         return PrivilegedDiagnostics(
             state_vector=state_vector,

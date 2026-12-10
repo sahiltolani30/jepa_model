@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Any
 
 import gymnasium as gym
@@ -15,6 +16,110 @@ from acwl.contracts.types import (
     PrivilegedDiagnostics,
     ResetResult,
 )
+
+
+def _validate_adapter_int(
+    value: Any,
+    name: str,
+    *,
+    min_value: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    int_val = int(value)
+    if min_value is not None and int_val < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {int_val}")
+    return int_val
+
+
+class CapturePreResetWrapper(gym.Wrapper[Any, Any, Any, Any]):
+    """Capture pre-reset rendered RGB frame and optional diagnostics before same-step autoreset."""
+
+    def __init__(
+        self,
+        env: gym.Env[Any, Any],
+        *,
+        capture_diagnostics: bool = True,
+        diagnostics_fn: Callable[[Any, dict[str, Any], gym.Env[Any, Any]], Any] | None = None,
+    ) -> None:
+        super().__init__(env)
+        if not isinstance(capture_diagnostics, bool):
+            raise TypeError(
+                f"capture_diagnostics must be a bool, got {type(capture_diagnostics).__name__}"
+            )
+        self._capture_diagnostics = capture_diagnostics
+        self._diagnostics_fn = diagnostics_fn
+
+    def _capture_final_diagnostics(
+        self,
+        obs: Any,
+        info: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        if self._diagnostics_fn is not None:
+            return self._diagnostics_fn(obs, info, self.env)
+
+        diag: dict[str, Any] = {}
+        unwrapped = getattr(self.env, "unwrapped", self.env)
+        agent_pos = getattr(unwrapped, "agent_pos", None)
+        agent_dir = getattr(unwrapped, "agent_dir", None)
+        if agent_dir is None and isinstance(obs, dict):
+            agent_dir = obs.get("direction")
+
+        state_items: list[float] = []
+        if agent_pos is not None:
+            diag["agent_pos"] = [float(agent_pos[0]), float(agent_pos[1])]
+            state_items.extend([float(agent_pos[0]), float(agent_pos[1])])
+        if agent_dir is not None:
+            diag["agent_dir"] = int(agent_dir)
+            state_items.append(float(agent_dir))
+        if state_items:
+            diag["state_vector"] = np.array(state_items, dtype=np.float32)
+
+        if isinstance(obs, dict) and isinstance(obs.get("image"), np.ndarray):
+            symbolic = obs["image"]
+            non_empty = np.argwhere(symbolic[:, :, 0] > 1)
+            diag["object_annotations"] = [
+                {
+                    "local_pos": [int(r), int(c)],
+                    "object_id": int(symbolic[r, c, 0]),
+                    "color_id": int(symbolic[r, c, 1]),
+                    "state_id": int(symbolic[r, c, 2]),
+                }
+                for r, c in non_empty
+            ]
+
+        priv = info.get("privileged")
+        if isinstance(priv, dict):
+            diag["privileged"] = {
+                k: (np.array(v, copy=True) if isinstance(v, np.ndarray) else v)
+                for k, v in priv.items()
+            }
+        return diag if diag else None
+
+    def step(
+        self,
+        action: Any,
+    ) -> tuple[Any, float, bool, bool, dict[str, Any]]:
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        info_dict = dict(info) if info is not None else {}
+        if terminated or truncated:
+            frame = self.env.render()
+            if isinstance(frame, np.ndarray):
+                info_dict["final_rgb"] = np.ascontiguousarray(frame.copy())
+            elif (
+                isinstance(obs, np.ndarray)
+                and obs.ndim == 3
+                and obs.shape[2] == 3
+                and obs.dtype == np.uint8
+            ):
+                info_dict["final_rgb"] = np.ascontiguousarray(obs.copy())
+
+            if self._capture_diagnostics:
+                final_diag = self._capture_final_diagnostics(obs, info_dict)
+                if final_diag is not None:
+                    info_dict["final_diagnostics"] = final_diag
+
+        return obs, float(reward), bool(terminated), bool(truncated), info_dict
 
 
 class LegacyGymCompatibilityWrapper(gym.Env[Any, Any]):
@@ -79,13 +184,24 @@ class GymnasiumPixelAdapter(ABC):
         collect_diagnostics: bool = False,
         action_repeat: int = 1,
     ) -> None:
-        if action_repeat < 1:
-            raise ValueError(f"action_repeat must be >= 1, got {action_repeat}")
+        if not isinstance(env_id, str) or not env_id:
+            raise ValueError("env_id must be a non-empty string")
+        if not isinstance(include_goal, bool):
+            raise TypeError(
+                f"include_goal must be a bool, got {type(include_goal).__name__}"
+            )
+        if not isinstance(collect_diagnostics, bool):
+            raise TypeError(
+                f"collect_diagnostics must be a bool, got {type(collect_diagnostics).__name__}"
+            )
+        validated_repeat = _validate_adapter_int(
+            action_repeat, "action_repeat", min_value=1
+        )
         self._env = env
         self._env_id = env_id
         self._include_goal = include_goal
         self._collect_diagnostics = collect_diagnostics
-        self._action_repeat = action_repeat
+        self._action_repeat = validated_repeat
         self._action_space_spec = self._build_action_space_spec(env)
         self._episode_id = -1
         self._step_id = 0
@@ -136,6 +252,8 @@ class GymnasiumPixelAdapter(ABC):
         info: dict[str, Any],
         *,
         is_final_step: bool,
+        outer_info: dict[str, Any] | None = None,
+        autoreset_detected: bool = False,
     ) -> np.ndarray:
         """Extract a uint8 [H, W, 3] RGB frame from the environment."""
 
@@ -147,6 +265,10 @@ class GymnasiumPixelAdapter(ABC):
         self,
         raw_obs: Any,
         info: dict[str, Any],
+        *,
+        is_final_step: bool = False,
+        outer_info: dict[str, Any] | None = None,
+        autoreset_detected: bool = False,
     ) -> PrivilegedDiagnostics | None:
         """Extract diagnostic-only simulator internals (never exposed to agent)."""
         return None
@@ -157,8 +279,16 @@ class GymnasiumPixelAdapter(ABC):
         info: dict[str, Any],
         *,
         is_final_step: bool,
+        outer_info: dict[str, Any] | None = None,
+        autoreset_detected: bool = False,
     ) -> AgentObservation:
-        rgb = self._extract_rgb(raw_obs, info, is_final_step=is_final_step)
+        rgb = self._extract_rgb(
+            raw_obs,
+            info,
+            is_final_step=is_final_step,
+            outer_info=outer_info,
+            autoreset_detected=autoreset_detected,
+        )
         goal = self._extract_goal(raw_obs) if self._include_goal else None
         return AgentObservation(
             rgb=rgb,
@@ -177,18 +307,38 @@ class GymnasiumPixelAdapter(ABC):
         options: dict[str, Any] | None = None,
     ) -> ResetResult:
         """Reset the environment and return the initial pixel-only observation."""
-        self._episode_id = self._episode_id + 1 if episode_id is None else int(episode_id)
+        validated_seed = (
+            None if seed is None else _validate_adapter_int(seed, "seed")
+        )
+        next_episode_id = (
+            self._episode_id + 1
+            if episode_id is None
+            else _validate_adapter_int(episode_id, "episode_id", min_value=0)
+        )
+        self._episode_id = next_episode_id
         self._step_id = 0
-        self._last_seed = seed
-        raw_obs, info = self._env.reset(seed=seed, options=options)
+        self._last_seed = validated_seed
+        raw_obs, info = self._env.reset(seed=validated_seed, options=options)
         info_dict = dict(info) if info is not None else {}
 
         self._episode_active = True
         self._episode_ended = False
 
-        observation = self._make_observation(raw_obs, info_dict, is_final_step=False)
+        observation = self._make_observation(
+            raw_obs,
+            info_dict,
+            is_final_step=False,
+            outer_info=info_dict,
+            autoreset_detected=False,
+        )
         diagnostics = (
-            self._extract_diagnostics(raw_obs, info_dict)
+            self._extract_diagnostics(
+                raw_obs,
+                info_dict,
+                is_final_step=False,
+                outer_info=info_dict,
+                autoreset_detected=False,
+            )
             if self._collect_diagnostics
             else None
         )
@@ -214,9 +364,11 @@ class GymnasiumPixelAdapter(ABC):
         truncated = False
         raw_obs: Any = None
         info_dict: dict[str, Any] = {}
+        executed_steps = 0
 
         for _ in range(self._action_repeat):
             raw_obs, reward, step_term, step_trunc, info = self._env.step(native_action)
+            executed_steps += 1
             total_reward += float(reward)
             terminated = bool(step_term)
             truncated = bool(step_trunc)
@@ -224,23 +376,42 @@ class GymnasiumPixelAdapter(ABC):
             if terminated or truncated:
                 break
 
-        # Preserve final pre-reset observation if an underlying autoreset wrapper fired.
+        # Preserve both outer_info (final_rgb/final_diagnostics) and final_info on same-step autoreset.
         is_final_step = terminated or truncated
-        final_obs = raw_obs
-        final_info = info_dict
-        if is_final_step and "final_observation" in info_dict and info_dict["final_observation"] is not None:
-            final_obs = info_dict["final_observation"]
-            if isinstance(info_dict.get("final_info"), dict):
-                final_info = dict(info_dict["final_info"])
+        outer_info = info_dict
+        autoreset_detected = is_final_step and (
+            "final_observation" in outer_info or "final_info" in outer_info
+        )
+        if autoreset_detected:
+            final_obs = outer_info.get("final_observation")
+            raw_final_info = outer_info.get("final_info")
+            final_info = (
+                dict(raw_final_info)
+                if isinstance(raw_final_info, dict)
+                else outer_info
+            )
+        else:
+            final_obs = raw_obs
+            final_info = outer_info
 
         self._step_id += 1
         self._episode_ended = is_final_step
 
         observation = self._make_observation(
-            final_obs, final_info, is_final_step=is_final_step
+            final_obs,
+            final_info,
+            is_final_step=is_final_step,
+            outer_info=outer_info,
+            autoreset_detected=autoreset_detected,
         )
         diagnostics = (
-            self._extract_diagnostics(final_obs, final_info)
+            self._extract_diagnostics(
+                final_obs,
+                final_info,
+                is_final_step=is_final_step,
+                outer_info=outer_info,
+                autoreset_detected=autoreset_detected,
+            )
             if self._collect_diagnostics
             else None
         )
@@ -250,6 +421,7 @@ class GymnasiumPixelAdapter(ABC):
             terminated=terminated,
             truncated=truncated,
             diagnostics=diagnostics,
+            action_repeat=executed_steps,
         )
 
     def close(self) -> None:

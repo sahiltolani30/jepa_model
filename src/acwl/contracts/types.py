@@ -9,6 +9,61 @@ import gymnasium as gym
 import numpy as np
 
 
+def _validate_int(
+    value: Any,
+    name: str,
+    *,
+    min_value: int | None = None,
+    allow_np_integer: bool = True,
+) -> int:
+    """Validate an integer field, explicitly rejecting booleans."""
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be an integer, got bool")
+    allowed: tuple[type[Any], ...] = (int, np.integer) if allow_np_integer else (int,)
+    if not isinstance(value, allowed):
+        raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
+    int_val = int(value)
+    if min_value is not None and int_val < min_value:
+        raise ValueError(f"{name} must be >= {min_value}, got {int_val}")
+    return int_val
+
+
+def _validate_non_empty_str(value: Any, name: str) -> str:
+    """Validate that a field is a non-empty string."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{name} must be a non-empty string")
+    return value
+
+
+def _validate_finite_number(value: Any, name: str) -> float:
+    """Validate a finite numeric scalar, explicitly rejecting booleans."""
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a finite number, got bool")
+    if not isinstance(value, (int, float, np.number)):
+        raise TypeError(f"{name} must be a finite number, got {type(value).__name__}")
+    fval = float(value)
+    if not np.isfinite(fval):
+        raise ValueError(f"{name} must be finite, got {value}")
+    return fval
+
+
+def _serialize_action_native(action_native: Any) -> int | list[Any]:
+    """Convert action_native to JSON-serializable int or list."""
+    if isinstance(action_native, np.ndarray):
+        result = action_native.tolist()
+        if isinstance(result, list):
+            return result
+        return int(result)
+    if isinstance(action_native, list):
+        return [
+            _serialize_action_native(item)
+            if isinstance(item, (list, np.ndarray, np.integer))
+            else (float(item) if isinstance(item, np.floating) else item)
+            for item in action_native
+        ]
+    return int(action_native)
+
+
 def _validate_rgb_frame(rgb: np.ndarray) -> np.ndarray:
     """Validate an RGB uint8 HWC frame and return a contiguous read-only copy."""
     if not isinstance(rgb, np.ndarray):
@@ -45,12 +100,13 @@ class AgentObservation:
     def __post_init__(self) -> None:
         validated_rgb = _validate_rgb_frame(self.rgb)
         object.__setattr__(self, "rgb", validated_rgb)
-        if not isinstance(self.env_id, str) or not self.env_id:
-            raise ValueError("env_id must be a non-empty string")
-        if self.episode_id < 0:
-            raise ValueError(f"episode_id must be >= 0, got {self.episode_id}")
-        if self.step_id < 0:
-            raise ValueError(f"step_id must be >= 0, got {self.step_id}")
+        _validate_non_empty_str(self.env_id, "env_id")
+        object.__setattr__(
+            self, "episode_id", _validate_int(self.episode_id, "episode_id", min_value=0)
+        )
+        object.__setattr__(
+            self, "step_id", _validate_int(self.step_id, "step_id", min_value=0)
+        )
         if self.goal is not None and not isinstance(self.goal, str):
             raise TypeError(f"goal must be str or None, got {type(self.goal).__name__}")
         if self.proprioception is not None:
@@ -93,16 +149,21 @@ class EnvStep:
     terminated: bool
     truncated: bool
     diagnostics: PrivilegedDiagnostics | None = None
+    action_repeat: int = 1
 
     def __post_init__(self) -> None:
         if not isinstance(self.observation, AgentObservation):
             raise TypeError("observation must be an AgentObservation")
-        if not np.isfinite(self.reward):
-            raise ValueError(f"reward must be finite, got {self.reward}")
+        object.__setattr__(self, "reward", _validate_finite_number(self.reward, "reward"))
         if not isinstance(self.terminated, bool):
             raise TypeError("terminated must be a bool")
         if not isinstance(self.truncated, bool):
             raise TypeError("truncated must be a bool")
+        object.__setattr__(
+            self,
+            "action_repeat",
+            _validate_int(self.action_repeat, "action_repeat", min_value=1),
+        )
 
     @property
     def episode_ended(self) -> bool:
@@ -124,8 +185,8 @@ class ActionSpaceSpec:
             raise ValueError(
                 f"Only Discrete action spaces are supported in M0/M1, got {self.space_type}"
             )
-        if self.n <= 0:
-            raise ValueError(f"Discrete action count n must be positive, got {self.n}")
+        object.__setattr__(self, "n", _validate_int(self.n, "n", min_value=1))
+        object.__setattr__(self, "start", _validate_int(self.start, "start"))
         if self.action_names and len(self.action_names) != self.n:
             raise ValueError(
                 f"action_names length ({len(self.action_names)}) must match n ({self.n})"
@@ -211,21 +272,63 @@ class TransitionRecord:
     next_obs_rgb: np.ndarray
     obs_frame_id: str
     next_obs_frame_id: str
-    action_native: int
+    action_native: int | np.integer | list[Any] | np.ndarray
     action_token: int
     action_repeat: int
     reward: float
     terminated: bool
     truncated: bool
     goal: str | None = None
+    run_id: str = "default"
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "obs_rgb", _validate_rgb_frame(self.obs_rgb))
-        object.__setattr__(self, "next_obs_rgb", _validate_rgb_frame(self.next_obs_rgb))
-        if not np.isfinite(self.reward):
-            raise ValueError(f"reward must be finite, got {self.reward}")
-        if self.action_repeat < 1:
-            raise ValueError(f"action_repeat must be >= 1, got {self.action_repeat}")
+        _validate_non_empty_str(self.schema_version, "schema_version")
+        _validate_non_empty_str(self.preprocessing_version, "preprocessing_version")
+        _validate_non_empty_str(self.env_id, "env_id")
+        object.__setattr__(
+            self, "episode_id", _validate_int(self.episode_id, "episode_id", min_value=0)
+        )
+        object.__setattr__(
+            self, "step_id", _validate_int(self.step_id, "step_id", min_value=0)
+        )
+        if self.seed is not None:
+            object.__setattr__(self, "seed", _validate_int(self.seed, "seed"))
+        validated_obs = _validate_rgb_frame(self.obs_rgb)
+        validated_next = _validate_rgb_frame(self.next_obs_rgb)
+        if validated_obs.shape != validated_next.shape:
+            raise ValueError(
+                f"obs_rgb shape {validated_obs.shape} must match next_obs_rgb shape {validated_next.shape}"
+            )
+        object.__setattr__(self, "obs_rgb", validated_obs)
+        object.__setattr__(self, "next_obs_rgb", validated_next)
+        _validate_non_empty_str(self.obs_frame_id, "obs_frame_id")
+        _validate_non_empty_str(self.next_obs_frame_id, "next_obs_frame_id")
+        if isinstance(self.action_native, bool) or not isinstance(
+            self.action_native, (int, np.integer, list, np.ndarray)
+        ):
+            raise TypeError(
+                f"action_native must be int, np.integer, list, or np.ndarray, got {type(self.action_native).__name__}"
+            )
+        if isinstance(self.action_native, np.ndarray) and self.action_native.dtype == np.bool_:
+            raise TypeError("action_native ndarray must not have bool dtype")
+        object.__setattr__(
+            self,
+            "action_token",
+            _validate_int(self.action_token, "action_token", min_value=0),
+        )
+        object.__setattr__(
+            self,
+            "action_repeat",
+            _validate_int(self.action_repeat, "action_repeat", min_value=1),
+        )
+        object.__setattr__(self, "reward", _validate_finite_number(self.reward, "reward"))
+        if not isinstance(self.terminated, bool):
+            raise TypeError("terminated must be a bool")
+        if not isinstance(self.truncated, bool):
+            raise TypeError("truncated must be a bool")
+        if self.goal is not None and not isinstance(self.goal, str):
+            raise TypeError(f"goal must be str or None, got {type(self.goal).__name__}")
+        _validate_non_empty_str(self.run_id, "run_id")
 
     def metadata_dict(self) -> dict[str, Any]:
         """Return JSON-serializable transition metadata without raw pixel arrays."""
@@ -233,6 +336,7 @@ class TransitionRecord:
             "schema_version": self.schema_version,
             "preprocessing_version": self.preprocessing_version,
             "env_id": self.env_id,
+            "run_id": self.run_id,
             "episode_id": int(self.episode_id),
             "step_id": int(self.step_id),
             "seed": None if self.seed is None else int(self.seed),
@@ -241,7 +345,7 @@ class TransitionRecord:
             "obs_shape": list(self.obs_rgb.shape),
             "obs_dtype": str(self.obs_rgb.dtype),
             "channel_order": "RGB",
-            "action_native": int(self.action_native),
+            "action_native": _serialize_action_native(self.action_native),
             "action_token": int(self.action_token),
             "action_repeat": int(self.action_repeat),
             "reward": float(self.reward),
@@ -263,3 +367,25 @@ class EpisodeSummary:
     terminated: bool
     truncated: bool
     goal: str | None = None
+
+    def __post_init__(self) -> None:
+        _validate_non_empty_str(self.env_id, "env_id")
+        object.__setattr__(
+            self, "episode_id", _validate_int(self.episode_id, "episode_id", min_value=0)
+        )
+        if self.seed is not None:
+            object.__setattr__(self, "seed", _validate_int(self.seed, "seed"))
+        object.__setattr__(
+            self, "num_steps", _validate_int(self.num_steps, "num_steps", min_value=0)
+        )
+        object.__setattr__(
+            self,
+            "total_reward",
+            _validate_finite_number(self.total_reward, "total_reward"),
+        )
+        if not isinstance(self.terminated, bool):
+            raise TypeError("terminated must be a bool")
+        if not isinstance(self.truncated, bool):
+            raise TypeError("truncated must be a bool")
+        if self.goal is not None and not isinstance(self.goal, str):
+            raise TypeError(f"goal must be str or None, got {type(self.goal).__name__}")

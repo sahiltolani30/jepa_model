@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -55,11 +56,18 @@ class RolloutCollector:
         *,
         num_episodes: int,
         base_seed: int = 0,
+        run_id: str | None = None,
         save: bool = True,
     ) -> list[EpisodeSummary]:
         """Collect complete episodes while strictly respecting episode boundaries."""
         if num_episodes < 1:
             raise ValueError(f"num_episodes must be >= 1, got {num_episodes}")
+        if run_id is None:
+            resolved_run_id = f"run_{uuid.uuid4().hex[:12]}"
+        elif not isinstance(run_id, str) or not run_id:
+            raise ValueError("run_id must be a non-empty string")
+        else:
+            resolved_run_id = run_id
 
         summaries: list[EpisodeSummary] = []
         for ep_idx in range(num_episodes):
@@ -79,6 +87,7 @@ class RolloutCollector:
 
                 store.add_transition(
                     env_id=adapter.env_id,
+                    run_id=resolved_run_id,
                     episode_id=obs.episode_id,
                     step_id=obs.step_id,
                     seed=ep_seed,
@@ -86,7 +95,7 @@ class RolloutCollector:
                     next_obs_rgb=step_res.observation.rgb,
                     action_native=native_action,
                     action_token=action_token,
-                    action_repeat=adapter.action_repeat,
+                    action_repeat=getattr(step_res, "action_repeat", adapter.action_repeat),
                     reward=step_res.reward,
                     terminated=step_res.terminated,
                     truncated=step_res.truncated,
@@ -132,8 +141,16 @@ def run_rollout_from_config(
     config: ExperimentConfig,
     *,
     output_dir: str | Path | None = None,
+    run_id: str | None = None,
 ) -> dict[str, Any]:
     """Execute a seeded random-agent rollout from an ExperimentConfig and persist artifacts."""
+    if run_id is None:
+        resolved_run_id = f"{config.experiment_name}_{uuid.uuid4().hex[:8]}"
+    elif not isinstance(run_id, str) or not run_id:
+        raise ValueError("run_id must be a non-empty string")
+    else:
+        resolved_run_id = run_id
+
     out_path = Path(output_dir or config.rollout.output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     logger = configure_logging(
@@ -157,6 +174,7 @@ def run_rollout_from_config(
             store,
             num_episodes=config.rollout.num_episodes,
             base_seed=config.seed,
+            run_id=resolved_run_id,
             save=True,
         )
         action_spec_dict = adapter.action_space_spec.to_dict()
@@ -168,6 +186,7 @@ def run_rollout_from_config(
         config,
         seed_state,
         extra={
+            "run_id": resolved_run_id,
             "action_space_spec": action_spec_dict,
             "num_transitions": len(store),
             "episodes": [asdict(s) for s in summaries],
@@ -179,6 +198,7 @@ def run_rollout_from_config(
 
     return {
         "output_dir": str(out_path),
+        "run_id": resolved_run_id,
         "num_episodes": len(summaries),
         "num_transitions": len(store),
         "action_space_spec": action_spec_dict,
