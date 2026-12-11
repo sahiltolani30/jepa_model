@@ -1,14 +1,22 @@
-"""Sharded compressed binary frame storage and schema-validated transition persistence."""
+"""Sharded binary frame storage, safe persistence, and order-independent window sampling."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import mmap
+import os
 import re
+import shutil
+import tempfile
+import uuid
+import zlib
 from collections import OrderedDict
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, fields
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO, Literal
 
 import numpy as np
 
@@ -16,12 +24,18 @@ from acwl.contracts.types import TransitionRecord
 from acwl.contracts.validation import (
     PREPROCESSING_VERSION,
     SCHEMA_VERSION,
+    build_transition_validator,
     load_transition_schema,
     validate_transition_metadata,
 )
 
 _RECORD_HAS_RUN_ID = any(f.name == "run_id" for f in fields(TransitionRecord))
-_SHARD_NAME_RE = re.compile(r"^shard_(\d+)\.npz$")
+_NPZ_SHARD_RE = re.compile(r"^shard_(\d+)\.npz$")
+_BIN_SHARD_RE = re.compile(r"^shard_(\d+)\.bin$")
+
+StorageFormat = Literal["packed_zlib", "mmap"]
+SaveMode = Literal["error", "append", "overwrite"]
+SamplingMode = Literal["full_or_episode_start", "episode_uniform", "uniform_transition"]
 
 
 def compute_frame_id(rgb: np.ndarray) -> str:
@@ -33,7 +47,7 @@ def compute_frame_id(rgb: np.ndarray) -> str:
 
 
 def _validate_positive_int(value: int, name: str, *, minimum: int = 1) -> int:
-    if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
         raise TypeError(f"{name} must be an integer, got {type(value).__name__}")
     ival = int(value)
     if ival < minimum:
@@ -47,36 +61,95 @@ def _validate_run_id(run_id: str) -> str:
     return run_id
 
 
+def _freeze_array(arr: np.ndarray) -> np.ndarray:
+    out = np.ascontiguousarray(arr)
+    out.setflags(write=False)
+    return out
+
+
+def _atomic_write_via_temp(
+    target_path: Path,
+    writer: Callable[[BinaryIO], None],
+) -> None:
+    """Write atomically to ``target_path`` via temp file + fsync + os.replace."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target_path.name}.",
+        suffix=".tmp",
+        dir=str(target_path.parent),
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            writer(handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_text(target_path: Path, text: str) -> None:
+    encoded = text.encode("utf-8")
+    _atomic_write_via_temp(target_path, lambda h: h.write(encoded))
+
+
 @dataclass(frozen=True)
 class MaskedWindow:
-    """Right-padded single-episode transition window with explicit valid mask."""
+    """Right-padded single-episode transition window preserving full training metadata."""
 
     obs_rgb: np.ndarray
     next_obs_rgb: np.ndarray
     action_tokens: np.ndarray
+    action_repeats: np.ndarray
     rewards: np.ndarray
     terminated: np.ndarray
     truncated: np.ndarray
     valid_mask: np.ndarray
     length: int
+    env_id: str
+    run_id: str
+    episode_id: int
+    step_ids: np.ndarray
+    goal: str | None
+    goals: tuple[str | None, ...]
 
 
 @dataclass(frozen=True)
 class MaskedWindowBatch:
-    """Batch of right-padded single-episode transition windows with explicit valid masks."""
+    """Batch of right-padded single-episode transition windows with training metadata."""
 
     obs_rgb: np.ndarray
     next_obs_rgb: np.ndarray
     action_tokens: np.ndarray
+    action_repeats: np.ndarray
     rewards: np.ndarray
     terminated: np.ndarray
     truncated: np.ndarray
     valid_mask: np.ndarray
     lengths: np.ndarray
+    env_ids: tuple[str, ...]
+    run_ids: tuple[str, ...]
+    episode_ids: np.ndarray
+    step_ids: np.ndarray
+    goals: tuple[str | None, ...]
+    step_goals: tuple[tuple[str | None, ...], ...]
 
 
 class EpisodeReplayStore:
-    """Replay storage pairing sharded compressed RGB frames (.npz) with JSONL metadata."""
+    """Replay storage pairing sharded binary RGB frames with schema-validated JSONL metadata.
+
+    Supports two scalable binary shard layouts under ``frames/``:
+    - ``packed_zlib`` (default): offset-indexed zlib-compressed binary frame records
+      (``shard_XXXXX.bin``) enabling O(1) single-frame reads without parsing a ZIP archive.
+    - ``mmap``: offset-indexed uncompressed binary shards (``shard_XXXXX.bin``) read
+      via cached ``mmap.mmap`` mappings for zero-decompression random sampling.
+
+    Retains read-only fallback compatibility for legacy ``shard_XXXXX.npz`` and
+    single-file ``frames.npz`` archives.
+    """
 
     def __init__(
         self,
@@ -85,31 +158,82 @@ class EpisodeReplayStore:
         schema_path: Path | None = None,
         shard_size: int = 256,
         max_cached_frames: int = 512,
+        max_open_shards: int = 16,
+        storage_format: StorageFormat = "packed_zlib",
     ) -> None:
+        if storage_format not in ("packed_zlib", "mmap"):
+            raise ValueError(
+                f"storage_format must be 'packed_zlib' or 'mmap', got {storage_format!r}"
+            )
         self._root_dir = Path(root_dir)
         self._schema = load_transition_schema(schema_path)
+        self._validator = build_transition_validator(self._schema)
         self._shard_size = _validate_positive_int(shard_size, "shard_size", minimum=1)
         self._max_cached_frames = _validate_positive_int(
             max_cached_frames, "max_cached_frames", minimum=0
         )
+        self._max_open_shards = _validate_positive_int(
+            max_open_shards, "max_open_shards", minimum=1
+        )
+        self._storage_format: StorageFormat = storage_format
 
         # Lightweight transition metadata kept separate from pixel arrays.
         self._meta_records: list[dict[str, Any]] = []
         self._seen_keys: set[tuple[str, str, int, int]] = set()
         self._persisted_record_count: int = 0
+        self._loaded_from_disk: bool = False
+        self._saved_by_instance: bool = False
 
-        # Sharded frame index & bounded LRU cache.
-        self._frame_index: dict[str, str] = {}
+        # Order-independent logical episode & contiguity index.
+        self._episodes: dict[tuple[str, str, int], list[int]] = {}
+        self._next_in_episode: dict[int, int] = {}
+        self._episode_chains: dict[tuple[str, str, int], list[list[int]]] = {}
+        self._dirty_episodes: set[tuple[str, str, int]] = set()
+
+        # Frame index & bounded LRU caches.
+        # Entry formats in _frame_index:
+        # - Legacy NPZ shard: str ("shard_00000.npz")
+        # - Packed/mmap binary shard: dict with shard, offset, nbytes, shape, dtype, codec
+        self._frame_index: dict[str, str | dict[str, Any]] = {}
         self._pending_frames: dict[str, np.ndarray] = {}
         self._frame_cache: OrderedDict[str, np.ndarray] = OrderedDict()
+        self._open_bin_handles: OrderedDict[Path, tuple[BinaryIO, mmap.mmap | None]] = (
+            OrderedDict()
+        )
 
         # Legacy single-file frames.npz read fallback state.
         self._legacy_frames_mode: bool = False
         self._legacy_frame_keys: set[str] = set()
 
-        # Per-window-size cached valid start indices, invalidated when records change.
-        self._window_cache: dict[int, tuple[int, ...]] = {}
-        self._window_set_cache: dict[int, frozenset[int]] = {}
+        # Cached valid start indices keyed by (window_size, env_id, run_id, obs_shape).
+        self._window_cache: dict[
+            tuple[int, str | None, str | None, tuple[int, int, int] | None],
+            tuple[int, ...],
+        ] = {}
+        self._window_set_cache: dict[
+            tuple[int, str | None, str | None, tuple[int, int, int] | None],
+            frozenset[int],
+        ] = {}
+
+    def close(self) -> None:
+        """Close any cached binary shard file handles and memory mappings."""
+        while self._open_bin_handles:
+            _, (handle, mm) = self._open_bin_handles.popitem(last=False)
+            if mm is not None:
+                mm.close()
+            handle.close()
+
+    def __enter__(self) -> EpisodeReplayStore:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @property
     def root_dir(self) -> Path:
@@ -133,12 +257,20 @@ class EpisodeReplayStore:
         return self.frames_dir / "index.json"
 
     @property
+    def backups_dir(self) -> Path:
+        return self._root_dir / "backups"
+
+    @property
     def shard_size(self) -> int:
         return self._shard_size
 
     @property
     def max_cached_frames(self) -> int:
         return self._max_cached_frames
+
+    @property
+    def storage_format(self) -> StorageFormat:
+        return self._storage_format
 
     @property
     def cached_frame_count(self) -> int:
@@ -154,8 +286,22 @@ class EpisodeReplayStore:
 
     @property
     def records(self) -> tuple[TransitionRecord, ...]:
-        """Materialize all transition records (loads frames on demand)."""
-        return tuple(self.get_transition(i) for i in range(len(self._meta_records)))
+        """Materialize all transition records (convenience for small stores; use iter_transitions for training)."""
+        return tuple(self.iter_transitions())
+
+    def iter_transitions(
+        self,
+        *,
+        env_id: str | None = None,
+        run_id: str | None = None,
+    ) -> Iterator[TransitionRecord]:
+        """Stream TransitionRecords one at a time without materializing the full dataset in RAM."""
+        for meta in self._meta_records:
+            if env_id is not None and meta["env_id"] != env_id:
+                continue
+            if run_id is not None and meta["run_id"] != run_id:
+                continue
+            yield self._build_record_from_meta(meta)
 
     def _invalidate_window_cache(self) -> None:
         self._window_cache.clear()
@@ -172,6 +318,34 @@ class EpisodeReplayStore:
         while len(self._frame_cache) > self._max_cached_frames:
             self._frame_cache.popitem(last=False)
 
+    def _get_bin_reader(
+        self,
+        shard_path: Path,
+        *,
+        use_mmap: bool,
+    ) -> tuple[BinaryIO, mmap.mmap | None]:
+        if shard_path in self._open_bin_handles:
+            handle, mm = self._open_bin_handles[shard_path]
+            if use_mmap and mm is None:
+                mm = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+                self._open_bin_handles[shard_path] = (handle, mm)
+            self._open_bin_handles.move_to_end(shard_path)
+            return handle, mm
+
+        handle = shard_path.open("rb")
+        mm: mmap.mmap | None = None
+        if use_mmap:
+            file_size = shard_path.stat().st_size
+            if file_size > 0:
+                mm = mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ)
+        self._open_bin_handles[shard_path] = (handle, mm)
+        while len(self._open_bin_handles) > self._max_open_shards:
+            _, (old_handle, old_mm) = self._open_bin_handles.popitem(last=False)
+            if old_mm is not None:
+                old_mm.close()
+            old_handle.close()
+        return handle, mm
+
     def get_frame(self, frame_id: str) -> np.ndarray:
         """Return a read-only uint8 RGB frame by frame_id using the bounded LRU cache."""
         if frame_id in self._frame_cache:
@@ -183,16 +357,56 @@ class EpisodeReplayStore:
             self._cache_put(frame_id, arr)
             return arr
 
-        shard_name = self._frame_index.get(frame_id)
-        if shard_name is not None:
-            shard_path = self.frames_dir / shard_name
+        entry = self._frame_index.get(frame_id)
+        if isinstance(entry, dict):
+            shard_path = self.frames_dir / str(entry["shard"])
+            offset = int(entry["offset"])
+            nbytes = int(entry["nbytes"])
+            shape = tuple(int(dim) for dim in entry["shape"])
+            dtype = np.dtype(str(entry["dtype"]))
+            codec = str(entry.get("codec", "packed_zlib"))
+
+            if codec == "mmap":
+                handle, mm = self._get_bin_reader(shard_path, use_mmap=True)
+                if mm is not None:
+                    raw_view = np.frombuffer(
+                        mm, dtype=dtype, count=int(np.prod(shape)), offset=offset
+                    ).reshape(shape)
+                    # Copy out of mmap so callers and caches never pin exported mmap pointers.
+                    arr = _freeze_array(np.array(raw_view, copy=True))
+                else:
+                    handle.seek(offset)
+                    raw_bytes = handle.read(nbytes)
+                    arr = _freeze_array(
+                        np.frombuffer(raw_bytes, dtype=dtype).reshape(shape)
+                    )
+            elif codec == "packed_zlib":
+                handle, _ = self._get_bin_reader(shard_path, use_mmap=False)
+                handle.seek(offset)
+                compressed = handle.read(nbytes)
+                if len(compressed) != nbytes:
+                    raise EOFError(
+                        f"Truncated frame {frame_id!r} in {shard_path}: "
+                        f"expected {nbytes} bytes, read {len(compressed)}"
+                    )
+                raw_bytes = zlib.decompress(compressed)
+                arr = _freeze_array(
+                    np.frombuffer(raw_bytes, dtype=dtype).reshape(shape)
+                )
+            else:
+                raise ValueError(f"Unsupported frame codec {codec!r} for {frame_id!r}")
+
+            self._cache_put(frame_id, arr)
+            return arr
+
+        if isinstance(entry, str):
+            shard_path = self.frames_dir / entry
             with np.load(shard_path, allow_pickle=False) as archive:
                 if frame_id not in archive.files:
                     raise KeyError(
                         f"Frame {frame_id!r} missing from shard {shard_path}"
                     )
-                arr = np.ascontiguousarray(archive[frame_id])
-            arr.setflags(write=False)
+                arr = _freeze_array(archive[frame_id])
             self._cache_put(frame_id, arr)
             return arr
 
@@ -202,8 +416,7 @@ class EpisodeReplayStore:
                     raise KeyError(
                         f"Frame {frame_id!r} missing from legacy archive {self.frames_path}"
                     )
-                arr = np.ascontiguousarray(archive[frame_id])
-            arr.setflags(write=False)
+                arr = _freeze_array(archive[frame_id])
             self._cache_put(frame_id, arr)
             return arr
 
@@ -212,6 +425,13 @@ class EpisodeReplayStore:
     def _build_record_from_meta(self, meta: dict[str, Any]) -> TransitionRecord:
         obs_rgb = self.get_frame(meta["obs_frame_id"])
         next_obs_rgb = self.get_frame(meta["next_obs_frame_id"])
+        expected_shape = tuple(int(d) for d in meta["obs_shape"])
+        if obs_rgb.shape != expected_shape or next_obs_rgb.shape != expected_shape:
+            raise ValueError(
+                f"Frame shape mismatch for transition ({meta['env_id']}, {meta['run_id']}, "
+                f"{meta['episode_id']}, {meta['step_id']}): metadata expects {expected_shape}, "
+                f"got obs={obs_rgb.shape}, next_obs={next_obs_rgb.shape}"
+            )
         kwargs: dict[str, Any] = {
             "schema_version": meta["schema_version"],
             "preprocessing_version": meta["preprocessing_version"],
@@ -239,6 +459,62 @@ class EpisodeReplayStore:
         """Materialize a single TransitionRecord by index."""
         meta = self._meta_records[idx]
         return self._build_record_from_meta(meta)
+
+    @staticmethod
+    def _is_contiguous_pair(cur: dict[str, Any], nxt: dict[str, Any]) -> bool:
+        return (
+            cur["env_id"] == nxt["env_id"]
+            and cur["run_id"] == nxt["run_id"]
+            and cur["episode_id"] == nxt["episode_id"]
+            and nxt["step_id"] == cur["step_id"] + 1
+            and not cur["terminated"]
+            and not cur["truncated"]
+            and cur["next_obs_frame_id"] == nxt["obs_frame_id"]
+        )
+
+    def _register_record_index(self, rec_idx: int, meta: dict[str, Any]) -> None:
+        stream_key = (meta["env_id"], meta["run_id"], int(meta["episode_id"]))
+        ep_indices = self._episodes.setdefault(stream_key, [])
+        if not ep_indices or meta["step_id"] > self._meta_records[ep_indices[-1]]["step_id"]:
+            if ep_indices:
+                prev_idx = ep_indices[-1]
+                if self._is_contiguous_pair(self._meta_records[prev_idx], meta):
+                    self._next_in_episode[prev_idx] = rec_idx
+                    chains = self._episode_chains[stream_key]
+                    chains[-1].append(rec_idx)
+                else:
+                    self._episode_chains[stream_key].append([rec_idx])
+            else:
+                self._episode_chains[stream_key] = [[rec_idx]]
+            ep_indices.append(rec_idx)
+        else:
+            # Out-of-order insertion inside this episode: mark for relinking.
+            ep_indices.append(rec_idx)
+            self._dirty_episodes.add(stream_key)
+
+    def _ensure_episode_links_clean(self) -> None:
+        if not self._dirty_episodes:
+            return
+        for stream_key in list(self._dirty_episodes):
+            ep_indices = self._episodes[stream_key]
+            for idx in ep_indices:
+                self._next_in_episode.pop(idx, None)
+            ep_indices.sort(key=lambda i: self._meta_records[i]["step_id"])
+            chains: list[list[int]] = []
+            for pos, idx in enumerate(ep_indices):
+                if pos == 0:
+                    chains.append([idx])
+                    continue
+                prev_idx = ep_indices[pos - 1]
+                if self._is_contiguous_pair(
+                    self._meta_records[prev_idx], self._meta_records[idx]
+                ):
+                    self._next_in_episode[prev_idx] = idx
+                    chains[-1].append(idx)
+                else:
+                    chains.append([idx])
+            self._episode_chains[stream_key] = chains
+        self._dirty_episodes.clear()
 
     def add_transition(
         self,
@@ -289,7 +565,7 @@ class EpisodeReplayStore:
         meta = record.metadata_dict()
         if "run_id" not in meta:
             meta["run_id"] = resolved_run_id
-        validate_transition_metadata(meta, schema=self._schema)
+        validate_transition_metadata(meta, validator=self._validator)
 
         collision_key = (
             meta["env_id"],
@@ -318,38 +594,228 @@ class EpisodeReplayStore:
         ):
             self._pending_frames[next_obs_frame_id] = record.next_obs_rgb
 
+        rec_idx = len(self._meta_records)
         self._meta_records.append(meta)
+        self._register_record_index(rec_idx, meta)
         self._invalidate_window_cache()
         return record
 
-    def _next_shard_index(self) -> int:
-        max_idx = -1
-        for shard_name in self._frame_index.values():
-            match = _SHARD_NAME_RE.match(shard_name)
-            if match:
-                max_idx = max(max_idx, int(match.group(1)))
+    def _existing_artifacts_on_disk(self) -> bool:
+        if self.transitions_path.exists() or self.frames_index_path.exists() or self.frames_path.exists():
+            return True
         if self.frames_dir.exists():
             for path in self.frames_dir.iterdir():
-                match = _SHARD_NAME_RE.match(path.name)
+                if _NPZ_SHARD_RE.match(path.name) or _BIN_SHARD_RE.match(path.name):
+                    return True
+        return False
+
+    def create_backup(self, *, label: str = "backup") -> Path | None:
+        """Create a timestamped backup copy of existing replay data before migration/overwrite."""
+        if not self._existing_artifacts_on_disk():
+            return None
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        backup_path = self.backups_dir / f"{label}_{stamp}_{uuid.uuid4().hex[:8]}"
+        backup_path.mkdir(parents=True, exist_ok=True)
+        if self.transitions_path.exists():
+            shutil.copy2(self.transitions_path, backup_path / "transitions.jsonl")
+        if self.frames_path.exists():
+            shutil.copy2(self.frames_path, backup_path / "frames.npz")
+        if self.frames_dir.exists():
+            shutil.copytree(self.frames_dir, backup_path / "frames")
+        return backup_path
+
+    def _next_shard_index(self) -> int:
+        max_idx = -1
+        for entry in self._frame_index.values():
+            shard_name = str(entry["shard"]) if isinstance(entry, dict) else str(entry)
+            for pattern in (_NPZ_SHARD_RE, _BIN_SHARD_RE):
+                match = pattern.match(shard_name)
                 if match:
                     max_idx = max(max_idx, int(match.group(1)))
+        if self.frames_dir.exists():
+            for path in self.frames_dir.iterdir():
+                for pattern in (_NPZ_SHARD_RE, _BIN_SHARD_RE):
+                    match = pattern.match(path.name)
+                    if match:
+                        max_idx = max(max_idx, int(match.group(1)))
         return max_idx + 1
 
-    def save(self) -> tuple[Path, Path]:
-        """Incrementally flush new shards and transition metadata without rewriting persisted shards."""
-        self._root_dir.mkdir(parents=True, exist_ok=True)
-        self.frames_dir.mkdir(parents=True, exist_ok=True)
+    def _write_binary_shard(
+        self,
+        shard_name: str,
+        chunk: list[tuple[str, np.ndarray]],
+    ) -> dict[str, dict[str, Any]]:
+        shard_path = self.frames_dir / shard_name
+        entries: dict[str, dict[str, Any]] = {}
+        codec = self._storage_format
 
-        # If loaded from legacy frames.npz, migrate legacy frames once into shards so index.json is complete.
+        def _write(handle: BinaryIO) -> None:
+            offset = 0
+            for fid, arr in chunk:
+                contig = np.ascontiguousarray(arr)
+                raw_bytes = contig.tobytes()
+                payload = (
+                    zlib.compress(raw_bytes, level=1)
+                    if codec == "packed_zlib"
+                    else raw_bytes
+                )
+                handle.write(payload)
+                entries[fid] = {
+                    "shard": shard_name,
+                    "offset": offset,
+                    "nbytes": len(payload),
+                    "shape": list(contig.shape),
+                    "dtype": str(contig.dtype),
+                    "codec": codec,
+                }
+                offset += len(payload)
+
+        _atomic_write_via_temp(shard_path, _write)
+        return entries
+
+    def _merge_disk_state_for_append(self) -> None:
+        """Load existing persisted state from disk and merge new pending records safely."""
+        existing = EpisodeReplayStore.load(
+            self._root_dir,
+            shard_size=self._shard_size,
+            max_cached_frames=self._max_cached_frames,
+            max_open_shards=self._max_open_shards,
+            storage_format=self._storage_format,
+        )
+        try:
+            overlap = existing._seen_keys & self._seen_keys
+            if overlap:
+                sample = next(iter(overlap))
+                raise ValueError(
+                    f"Cannot append to existing replay store at {self._root_dir}: "
+                    f"duplicate transition key {sample}"
+                )
+
+            if existing._legacy_frames_mode:
+                existing.create_backup(label="legacy_migration")
+                existing._migrate_legacy_frames_to_pending()
+
+            merged_meta = list(existing._meta_records) + list(self._meta_records)
+            merged_seen = set(existing._seen_keys) | set(self._seen_keys)
+            merged_index = dict(existing._frame_index)
+            merged_pending = dict(existing._pending_frames)
+            for fid, arr in self._pending_frames.items():
+                if fid not in merged_index and fid not in merged_pending:
+                    merged_pending[fid] = arr
+
+            self._meta_records = merged_meta
+            self._seen_keys = merged_seen
+            self._frame_index = merged_index
+            self._pending_frames = merged_pending
+            self._persisted_record_count = existing._persisted_record_count
+            self._loaded_from_disk = True
+
+            # Rebuild logical episode index cleanly from merged metadata.
+            self._episodes.clear()
+            self._next_in_episode.clear()
+            self._episode_chains.clear()
+            self._dirty_episodes.clear()
+            for idx, meta in enumerate(self._meta_records):
+                self._register_record_index(idx, meta)
+            self._ensure_episode_links_clean()
+            self._invalidate_window_cache()
+        finally:
+            existing.close()
+
+    def _migrate_legacy_frames_to_pending(self) -> None:
         if self._legacy_frames_mode and self.frames_path.exists():
             with np.load(self.frames_path, allow_pickle=False) as archive:
                 for key in archive.files:
                     if key not in self._frame_index and key not in self._pending_frames:
-                        arr = np.ascontiguousarray(archive[key])
-                        arr.setflags(write=False)
-                        self._pending_frames[key] = arr
+                        self._pending_frames[key] = _freeze_array(archive[key])
             self._legacy_frames_mode = False
             self._legacy_frame_keys.clear()
+
+    def save(
+        self,
+        *,
+        mode: SaveMode = "error",
+        backup: bool = True,
+    ) -> tuple[Path, Path]:
+        """Persist shards and metadata atomically with explicit append/overwrite safety.
+
+        Parameters
+        ----------
+        mode:
+            Controls behavior when ``root_dir`` already contains persisted replay data
+            and this instance did not originate from ``load()`` / a prior ``save()``:
+            - ``"error"`` (default): raise ``FileExistsError`` instead of silently overwriting.
+            - ``"append"``: safely load/validate existing keys and append only new data.
+            - ``"overwrite"``: optionally back up existing data, clear stale shards, and rewrite.
+        backup:
+            When ``True`` (default), create a timestamped backup under ``backups/`` before
+            ``overwrite`` or legacy ``frames.npz`` migration.
+        """
+        if mode not in ("error", "append", "overwrite"):
+            raise ValueError(
+                f"save mode must be 'error', 'append', or 'overwrite', got {mode!r}"
+            )
+        if not isinstance(backup, bool):
+            raise TypeError(f"backup must be a bool, got {type(backup).__name__}")
+
+        disk_exists = self._existing_artifacts_on_disk()
+        is_owner_of_disk = self._loaded_from_disk or self._saved_by_instance
+
+        if disk_exists and not is_owner_of_disk:
+            if mode == "error":
+                raise FileExistsError(
+                    f"Replay store already exists at {self._root_dir}. "
+                    "Use EpisodeReplayStore.load(...) first, or pass mode='append' or mode='overwrite'."
+                )
+            if mode == "append":
+                self._merge_disk_state_for_append()
+            elif mode == "overwrite":
+                self.close()
+                if backup:
+                    self.create_backup(label="overwrite")
+                if self.transitions_path.exists():
+                    self.transitions_path.unlink()
+                if self.frames_path.exists():
+                    self.frames_path.unlink()
+                if self.frames_dir.exists():
+                    shutil.rmtree(self.frames_dir)
+                self._persisted_record_count = 0
+                self._frame_index.clear()
+                self._legacy_frames_mode = False
+                self._legacy_frame_keys.clear()
+        elif disk_exists and is_owner_of_disk and mode == "overwrite":
+            self.close()
+            if backup:
+                self.create_backup(label="overwrite")
+            # Re-stage any already-indexed frames into _pending_frames before wiping shards.
+            needed_fids = {
+                meta["obs_frame_id"] for meta in self._meta_records
+            } | {
+                meta["next_obs_frame_id"] for meta in self._meta_records
+            }
+            for fid in needed_fids:
+                if fid not in self._pending_frames:
+                    # Wait: fetch from current shards before deleting frames_dir.
+                    self._pending_frames[fid] = self.get_frame(fid)
+            self.close()
+            if self.transitions_path.exists():
+                self.transitions_path.unlink()
+            if self.frames_path.exists():
+                self.frames_path.unlink()
+            if self.frames_dir.exists():
+                shutil.rmtree(self.frames_dir)
+            self._persisted_record_count = 0
+            self._frame_index.clear()
+            self._legacy_frames_mode = False
+            self._legacy_frame_keys.clear()
+
+        self._root_dir.mkdir(parents=True, exist_ok=True)
+        self.frames_dir.mkdir(parents=True, exist_ok=True)
+
+        if self._legacy_frames_mode:
+            if backup:
+                self.create_backup(label="legacy_migration")
+            self._migrate_legacy_frames_to_pending()
 
         shards_written = False
         if self._pending_frames:
@@ -357,32 +823,46 @@ class EpisodeReplayStore:
             next_idx = self._next_shard_index()
             for offset in range(0, len(pending_items), self._shard_size):
                 chunk = pending_items[offset : offset + self._shard_size]
-                shard_name = f"shard_{next_idx:05d}.npz"
-                shard_path = self.frames_dir / shard_name
-                np.savez_compressed(shard_path, **{fid: arr for fid, arr in chunk})
-                for fid, _ in chunk:
-                    self._frame_index[fid] = shard_name
+                shard_name = f"shard_{next_idx:05d}.bin"
+                entries = self._write_binary_shard(shard_name, chunk)
+                self._frame_index.update(entries)
                 next_idx += 1
             self._pending_frames.clear()
             shards_written = True
 
         if shards_written or not self.frames_index_path.exists():
-            with self.frames_index_path.open("w", encoding="utf-8") as handle:
-                json.dump(self._frame_index, handle, indent=2, sort_keys=True)
+            _atomic_write_text(
+                self.frames_index_path,
+                json.dumps(self._frame_index, indent=2, sort_keys=True),
+            )
 
-        if self._persisted_record_count == 0 or not self.transitions_path.exists():
-            with self.transitions_path.open("w", encoding="utf-8") as handle:
+        if (
+            self._persisted_record_count == 0
+            or not self.transitions_path.exists()
+            or mode == "overwrite"
+        ):
+            def _write_all_transitions(handle: BinaryIO) -> None:
                 for meta in self._meta_records:
-                    validate_transition_metadata(meta, schema=self._schema)
-                    handle.write(json.dumps(meta, sort_keys=True) + "\n")
+                    validate_transition_metadata(meta, validator=self._validator)
+                    handle.write((json.dumps(meta, sort_keys=True) + "\n").encode("utf-8"))
+
+            _atomic_write_via_temp(self.transitions_path, _write_all_transitions)
             self._persisted_record_count = len(self._meta_records)
         elif len(self._meta_records) > self._persisted_record_count:
-            with self.transitions_path.open("a", encoding="utf-8") as handle:
-                for meta in self._meta_records[self._persisted_record_count :]:
-                    validate_transition_metadata(meta, schema=self._schema)
-                    handle.write(json.dumps(meta, sort_keys=True) + "\n")
+            new_metas = self._meta_records[self._persisted_record_count :]
+            for meta in new_metas:
+                validate_transition_metadata(meta, validator=self._validator)
+
+            def _write_merged_transitions(handle: BinaryIO) -> None:
+                with self.transitions_path.open("rb") as existing_handle:
+                    shutil.copyfileobj(existing_handle, handle)
+                for meta in new_metas:
+                    handle.write((json.dumps(meta, sort_keys=True) + "\n").encode("utf-8"))
+
+            _atomic_write_via_temp(self.transitions_path, _write_merged_transitions)
             self._persisted_record_count = len(self._meta_records)
 
+        self._saved_by_instance = True
         return self.transitions_path, self.frames_index_path
 
     @classmethod
@@ -393,6 +873,8 @@ class EpisodeReplayStore:
         schema_path: Path | None = None,
         shard_size: int = 256,
         max_cached_frames: int = 512,
+        max_open_shards: int = 16,
+        storage_format: StorageFormat = "packed_zlib",
     ) -> EpisodeReplayStore:
         """Load transition metadata and frame index lazily without decompressing frames into RAM."""
         store = cls(
@@ -400,6 +882,8 @@ class EpisodeReplayStore:
             schema_path=schema_path,
             shard_size=shard_size,
             max_cached_frames=max_cached_frames,
+            max_open_shards=max_open_shards,
+            storage_format=storage_format,
         )
         if not store.transitions_path.exists():
             raise FileNotFoundError(
@@ -413,12 +897,14 @@ class EpisodeReplayStore:
                 raise ValueError(
                     f"Invalid frame index at {store.frames_index_path}: expected JSON object"
                 )
-            store._frame_index = {str(k): str(v) for k, v in raw_index.items()}
+            store._frame_index = {
+                str(k): (dict(v) if isinstance(v, dict) else str(v))
+                for k, v in raw_index.items()
+            }
             available_frame_ids = set(store._frame_index.keys())
         elif store.frames_path.exists():
             store._legacy_frames_mode = True
             with np.load(store.frames_path, allow_pickle=False) as archive:
-                # archive.files inspects zip directory metadata only; no array decompression.
                 store._legacy_frame_keys = set(archive.files)
             available_frame_ids = store._legacy_frame_keys
         else:
@@ -432,7 +918,7 @@ class EpisodeReplayStore:
                 if not stripped:
                     continue
                 meta: dict[str, Any] = json.loads(stripped)
-                validate_transition_metadata(meta, schema=store._schema)
+                validate_transition_metadata(meta, validator=store._validator)
                 if meta["obs_frame_id"] not in available_frame_ids:
                     raise KeyError(
                         f"Missing obs_frame_id {meta['obs_frame_id']!r} in frame index"
@@ -452,9 +938,13 @@ class EpisodeReplayStore:
                         f"Duplicate transition key in {store.transitions_path}: {collision_key}"
                     )
                 store._seen_keys.add(collision_key)
+                rec_idx = len(store._meta_records)
                 store._meta_records.append(meta)
+                store._register_record_index(rec_idx, meta)
 
+        store._ensure_episode_links_clean()
         store._persisted_record_count = len(store._meta_records)
+        store._loaded_from_disk = True
         store._invalidate_window_cache()
         return store
 
@@ -468,134 +958,180 @@ class EpisodeReplayStore:
 
         Raises ValueError if ``episode_id`` matches multiple ``(env_id, run_id)`` streams.
         """
-        matching_indices: list[int] = []
-        distinct_streams: set[tuple[str, str]] = set()
-        for idx, meta in enumerate(self._meta_records):
-            if meta["episode_id"] != episode_id:
-                continue
-            if env_id is not None and meta["env_id"] != env_id:
-                continue
-            if run_id is not None and meta["run_id"] != run_id:
-                continue
-            matching_indices.append(idx)
-            distinct_streams.add((meta["env_id"], meta["run_id"]))
-
-        if len(distinct_streams) > 1:
+        self._ensure_episode_links_clean()
+        matching_streams = [
+            key
+            for key in self._episodes
+            if key[2] == episode_id
+            and (env_id is None or key[0] == env_id)
+            and (run_id is None or key[1] == run_id)
+        ]
+        if len(matching_streams) > 1:
+            streams = [(k[0], k[1]) for k in matching_streams]
             raise ValueError(
                 f"Ambiguous episode_id={episode_id} across multiple (env_id, run_id) "
-                f"streams: {sorted(distinct_streams)}; specify env_id and/or run_id"
+                f"streams: {sorted(streams)}; specify env_id and/or run_id"
+            )
+        if not matching_streams:
+            return []
+        return [self.get_transition(i) for i in self._episodes[matching_streams[0]]]
+
+    def _filtered_chains(
+        self,
+        *,
+        env_id: str | None = None,
+        run_id: str | None = None,
+        obs_shape: tuple[int, int, int] | None = None,
+    ) -> list[list[int]]:
+        self._ensure_episode_links_clean()
+        chains: list[list[int]] = []
+        for (ep_env_id, ep_run_id, _), ep_chains in self._episode_chains.items():
+            if env_id is not None and ep_env_id != env_id:
+                continue
+            if run_id is not None and ep_run_id != run_id:
+                continue
+            for chain in ep_chains:
+                if obs_shape is not None:
+                    first_shape = tuple(
+                        int(d) for d in self._meta_records[chain[0]]["obs_shape"]
+                    )
+                    if first_shape != obs_shape:
+                        continue
+                chains.append(chain)
+        return chains
+
+    def _assert_uniform_resolution(
+        self,
+        indices: list[int] | tuple[int, ...],
+        *,
+        context: str,
+    ) -> None:
+        shapes = {
+            tuple(int(d) for d in self._meta_records[idx]["obs_shape"])
+            for idx in indices
+        }
+        if len(shapes) > 1:
+            raise ValueError(
+                f"Mixed observation resolutions {sorted(shapes)} encountered in {context}; "
+                "filter explicitly with env_id, run_id, or obs_shape"
             )
 
-        matching_indices.sort(key=lambda i: self._meta_records[i]["step_id"])
-        return [self.get_transition(i) for i in matching_indices]
-
-    @staticmethod
-    def _is_contiguous_pair(cur: dict[str, Any], nxt: dict[str, Any]) -> bool:
-        return (
-            cur["env_id"] == nxt["env_id"]
-            and cur["run_id"] == nxt["run_id"]
-            and cur["episode_id"] == nxt["episode_id"]
-            and nxt["step_id"] == cur["step_id"] + 1
-            and not cur["terminated"]
-            and not cur["truncated"]
-            and cur["next_obs_frame_id"] == nxt["obs_frame_id"]
-        )
-
-    def _compute_valid_window_starts(self, window_size: int) -> tuple[int, ...]:
+    def _compute_valid_window_starts(
+        self,
+        window_size: int,
+        *,
+        env_id: str | None = None,
+        run_id: str | None = None,
+        obs_shape: tuple[int, int, int] | None = None,
+    ) -> tuple[int, ...]:
         w = _validate_positive_int(window_size, "window_size", minimum=1)
-        if w in self._window_cache:
-            return self._window_cache[w]
+        cache_key = (w, env_id, run_id, obs_shape)
+        if cache_key in self._window_cache:
+            return self._window_cache[cache_key]
 
-        n_records = len(self._meta_records)
-        if n_records < w:
-            valid = ()
-        else:
-            starts: list[int] = []
-            for start in range(n_records - w + 1):
-                is_valid = True
-                for offset in range(w - 1):
-                    cur = self._meta_records[start + offset]
-                    nxt = self._meta_records[start + offset + 1]
-                    if not self._is_contiguous_pair(cur, nxt):
-                        is_valid = False
-                        break
-                if is_valid:
-                    starts.append(start)
-            valid = tuple(starts)
+        chains = self._filtered_chains(
+            env_id=env_id, run_id=run_id, obs_shape=obs_shape
+        )
+        starts: list[int] = []
+        for chain in chains:
+            if len(chain) >= w:
+                starts.extend(chain[: len(chain) - w + 1])
 
-        self._window_cache[w] = valid
-        self._window_set_cache[w] = frozenset(valid)
+        valid = tuple(starts)
+        self._window_cache[cache_key] = valid
+        self._window_set_cache[cache_key] = frozenset(valid)
         return valid
 
-    def valid_window_starts(self, window_size: int) -> list[int]:
-        """Return start indices for fixed-length transition windows that never cross episode boundaries."""
-        return list(self._compute_valid_window_starts(window_size))
+    def valid_window_starts(
+        self,
+        window_size: int,
+        *,
+        env_id: str | None = None,
+        run_id: str | None = None,
+        obs_shape: tuple[int, int, int] | None = None,
+    ) -> list[int]:
+        """Return start indices for fixed-length windows independent of insertion order."""
+        return list(
+            self._compute_valid_window_starts(
+                window_size, env_id=env_id, run_id=run_id, obs_shape=obs_shape
+            )
+        )
+
+    def _follow_chain(self, start: int, max_steps: int) -> list[int]:
+        self._ensure_episode_links_clean()
+        indices = [start]
+        cur = start
+        for _ in range(max_steps - 1):
+            nxt = self._next_in_episode.get(cur)
+            if nxt is None:
+                break
+            indices.append(nxt)
+            cur = nxt
+        return indices
 
     def get_window(self, start: int, window_size: int) -> list[TransitionRecord]:
-        """Return a contiguous transition window after verifying it does not cross episode boundaries."""
+        """Return a contiguous transition window without crossing episode boundaries."""
         w = _validate_positive_int(window_size, "window_size", minimum=1)
         self._compute_valid_window_starts(w)
-        if start not in self._window_set_cache[w]:
+        if start not in self._window_set_cache[(w, None, None, None)]:
             raise ValueError(
-                f"Window [{start}, {start + w}) is invalid or crosses an episode boundary"
+                f"Window starting at {start} of length {w} is invalid or crosses an episode boundary"
             )
-        return [self.get_transition(i) for i in range(start, start + w)]
+        indices = self._follow_chain(start, w)
+        return [self.get_transition(i) for i in indices]
 
     def sample_windows(
         self,
         window_size: int,
         batch_size: int,
         rng: np.random.Generator,
+        *,
+        env_id: str | None = None,
+        run_id: str | None = None,
+        obs_shape: tuple[int, int, int] | None = None,
     ) -> list[list[TransitionRecord]]:
         """Sample fixed-length windows guaranteed to lie within single episodes."""
         w = _validate_positive_int(window_size, "window_size", minimum=1)
         b = _validate_positive_int(batch_size, "batch_size", minimum=1)
-        valid_starts = self._compute_valid_window_starts(w)
+        valid_starts = self._compute_valid_window_starts(
+            w, env_id=env_id, run_id=run_id, obs_shape=obs_shape
+        )
         if not valid_starts:
             raise ValueError(
                 f"No valid windows of length {w} exist without crossing episode boundaries"
             )
+        self._assert_uniform_resolution(valid_starts, context="sample_windows")
         chosen = rng.choice(valid_starts, size=b, replace=True)
         return [
-            [self.get_transition(i) for i in range(int(s), int(s) + w)]
+            [self.get_transition(i) for i in self._follow_chain(int(s), w)]
             for s in chosen
         ]
 
     def get_masked_window(self, start: int, window_size: int) -> MaskedWindow:
-        """Return a right-padded single-episode window up to ``window_size`` steps.
-
-        Collects contiguous transitions within the same ``(env_id, run_id, episode_id)``
-        starting at ``start``, stopping at episode termination, truncation, or boundary.
-        Remaining positions up to ``window_size`` are zero-padded with ``valid_mask=False``.
-        """
+        """Return a right-padded single-episode window up to ``window_size`` steps."""
         w = _validate_positive_int(window_size, "window_size", minimum=1)
-        if isinstance(start, bool) or not isinstance(start, (int, np.integer)):
+        if isinstance(start, (bool, np.bool_)) or not isinstance(start, (int, np.integer)):
             raise TypeError(f"start must be an integer, got {type(start).__name__}")
         s = int(start)
         n_records = len(self._meta_records)
         if s < 0 or s >= n_records:
             raise ValueError(f"start index {s} out of range [0, {n_records})")
 
-        segment_indices = [s]
-        for offset in range(1, w):
-            idx = s + offset
-            if idx >= n_records:
-                break
-            cur = self._meta_records[idx - 1]
-            nxt = self._meta_records[idx]
-            if not self._is_contiguous_pair(cur, nxt):
-                break
-            segment_indices.append(idx)
-
+        segment_indices = self._follow_chain(s, w)
         length = len(segment_indices)
-        first_shape = tuple(int(dim) for dim in self._meta_records[s]["obs_shape"])
+        first_meta = self._meta_records[s]
+        first_shape = tuple(int(dim) for dim in first_meta["obs_shape"])
+
         obs_rgb = np.zeros((w, *first_shape), dtype=np.uint8)
         next_obs_rgb = np.zeros((w, *first_shape), dtype=np.uint8)
         action_tokens = np.zeros((w,), dtype=np.int64)
+        action_repeats = np.zeros((w,), dtype=np.int64)
         rewards = np.zeros((w,), dtype=np.float32)
         terminated = np.zeros((w,), dtype=bool)
         truncated = np.zeros((w,), dtype=bool)
         valid_mask = np.zeros((w,), dtype=bool)
+        step_ids = np.full((w,), -1, dtype=np.int64)
+        goals_list: list[str | None] = [None] * w
 
         for t, rec_idx in enumerate(segment_indices):
             meta = self._meta_records[rec_idx]
@@ -609,20 +1145,30 @@ class EpisodeReplayStore:
             obs_rgb[t] = obs_frame
             next_obs_rgb[t] = next_obs_frame
             action_tokens[t] = int(meta["action_token"])
+            action_repeats[t] = int(meta["action_repeat"])
             rewards[t] = float(meta["reward"])
             terminated[t] = bool(meta["terminated"])
             truncated[t] = bool(meta["truncated"])
             valid_mask[t] = True
+            step_ids[t] = int(meta["step_id"])
+            goals_list[t] = meta["goal"]
 
         return MaskedWindow(
-            obs_rgb=obs_rgb,
-            next_obs_rgb=next_obs_rgb,
-            action_tokens=action_tokens,
-            rewards=rewards,
-            terminated=terminated,
-            truncated=truncated,
-            valid_mask=valid_mask,
+            obs_rgb=_freeze_array(obs_rgb),
+            next_obs_rgb=_freeze_array(next_obs_rgb),
+            action_tokens=_freeze_array(action_tokens),
+            action_repeats=_freeze_array(action_repeats),
+            rewards=_freeze_array(rewards),
+            terminated=_freeze_array(terminated),
+            truncated=_freeze_array(truncated),
+            valid_mask=_freeze_array(valid_mask),
             length=length,
+            env_id=str(first_meta["env_id"]),
+            run_id=str(first_meta["run_id"]),
+            episode_id=int(first_meta["episode_id"]),
+            step_ids=_freeze_array(step_ids),
+            goal=goals_list[0],
+            goals=tuple(goals_list),
         )
 
     def sample_masked_windows(
@@ -633,42 +1179,93 @@ class EpisodeReplayStore:
         *,
         env_id: str | None = None,
         run_id: str | None = None,
+        obs_shape: tuple[int, int, int] | None = None,
+        sampling_mode: SamplingMode = "full_or_episode_start",
     ) -> MaskedWindowBatch:
         """Sample a batch of right-padded single-episode windows with explicit ``valid_mask``.
 
-        Handles episodes shorter than ``window_size`` and trailing episode segments without
-        ever crossing episode, run, or environment boundaries.
+        Sampling modes:
+        - ``"full_or_episode_start"`` (default): avoids tail-fragment oversampling by using
+          all full-length starts ``[0 .. L-W]`` for episodes with ``L >= W``, and ``[0]`` for
+          short episodes with ``L < W``.
+        - ``"episode_uniform"``: selects an episode uniformly first, then picks a start from
+          ``[0 .. max(0, L-W)]`` so short and long episodes receive equal episode weight.
+        - ``"uniform_transition"``: samples uniformly across all filtered transition indices
+          (including trailing sub-window tails of lengths ``1 .. W-1``).
         """
         w = _validate_positive_int(window_size, "window_size", minimum=1)
         b = _validate_positive_int(batch_size, "batch_size", minimum=1)
+        if sampling_mode not in (
+            "full_or_episode_start",
+            "episode_uniform",
+            "uniform_transition",
+        ):
+            raise ValueError(f"Unsupported sampling_mode: {sampling_mode!r}")
 
-        candidate_indices = [
-            idx
-            for idx, meta in enumerate(self._meta_records)
-            if (env_id is None or meta["env_id"] == env_id)
-            and (run_id is None or meta["run_id"] == run_id)
-        ]
-        if not candidate_indices:
+        chains = self._filtered_chains(
+            env_id=env_id, run_id=run_id, obs_shape=obs_shape
+        )
+        if not chains:
             raise ValueError("No transitions available for sample_masked_windows")
 
-        chosen = rng.choice(candidate_indices, size=b, replace=True)
-        windows = [self.get_masked_window(int(idx), w) for idx in chosen]
+        all_indices = [idx for chain in chains for idx in chain]
+        self._assert_uniform_resolution(all_indices, context="sample_masked_windows")
 
-        first_shape = windows[0].obs_rgb.shape[1:]
-        for win in windows[1:]:
-            if win.obs_rgb.shape[1:] != first_shape:
-                raise ValueError(
-                    "Cannot stack masked windows with differing observation shapes: "
-                    f"{first_shape} vs {win.obs_rgb.shape[1:]}"
-                )
+        if sampling_mode == "uniform_transition":
+            chosen_indices = [int(x) for x in rng.choice(all_indices, size=b, replace=True)]
+        elif sampling_mode == "full_or_episode_start":
+            starts: list[int] = []
+            for chain in chains:
+                if len(chain) >= w:
+                    starts.extend(chain[: len(chain) - w + 1])
+                else:
+                    starts.append(chain[0])
+            chosen_indices = [int(x) for x in rng.choice(starts, size=b, replace=True)]
+        else:  # episode_uniform
+            chain_starts = [
+                chain[: len(chain) - w + 1] if len(chain) >= w else [chain[0]]
+                for chain in chains
+            ]
+            chosen_chains = rng.integers(0, len(chain_starts), size=b)
+            chosen_indices = [
+                int(chain_starts[int(c_idx)][int(rng.integers(0, len(chain_starts[int(c_idx)])))])
+                for c_idx in chosen_chains
+            ]
+
+        windows = [self.get_masked_window(idx, w) for idx in chosen_indices]
 
         return MaskedWindowBatch(
-            obs_rgb=np.stack([win.obs_rgb for win in windows], axis=0),
-            next_obs_rgb=np.stack([win.next_obs_rgb for win in windows], axis=0),
-            action_tokens=np.stack([win.action_tokens for win in windows], axis=0),
-            rewards=np.stack([win.rewards for win in windows], axis=0),
-            terminated=np.stack([win.terminated for win in windows], axis=0),
-            truncated=np.stack([win.truncated for win in windows], axis=0),
-            valid_mask=np.stack([win.valid_mask for win in windows], axis=0),
-            lengths=np.asarray([win.length for win in windows], dtype=np.int64),
+            obs_rgb=_freeze_array(np.stack([win.obs_rgb for win in windows], axis=0)),
+            next_obs_rgb=_freeze_array(
+                np.stack([win.next_obs_rgb for win in windows], axis=0)
+            ),
+            action_tokens=_freeze_array(
+                np.stack([win.action_tokens for win in windows], axis=0)
+            ),
+            action_repeats=_freeze_array(
+                np.stack([win.action_repeats for win in windows], axis=0)
+            ),
+            rewards=_freeze_array(np.stack([win.rewards for win in windows], axis=0)),
+            terminated=_freeze_array(
+                np.stack([win.terminated for win in windows], axis=0)
+            ),
+            truncated=_freeze_array(
+                np.stack([win.truncated for win in windows], axis=0)
+            ),
+            valid_mask=_freeze_array(
+                np.stack([win.valid_mask for win in windows], axis=0)
+            ),
+            lengths=_freeze_array(
+                np.asarray([win.length for win in windows], dtype=np.int64)
+            ),
+            env_ids=tuple(win.env_id for win in windows),
+            run_ids=tuple(win.run_id for win in windows),
+            episode_ids=_freeze_array(
+                np.asarray([win.episode_id for win in windows], dtype=np.int64)
+            ),
+            step_ids=_freeze_array(
+                np.stack([win.step_ids for win in windows], axis=0)
+            ),
+            goals=tuple(win.goal for win in windows),
+            step_goals=tuple(win.goals for win in windows),
         )

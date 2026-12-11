@@ -220,6 +220,36 @@ def test_minigrid_same_step_autoreset_without_capture_wrapper_fails_loudly() -> 
         adapter.close()
 
 
+def test_capture_pre_reset_wrapper_detects_incorrect_ordering_and_preserves_final_rgb() -> None:
+    # Incorrect ordering: CapturePreResetWrapper placed OUTSIDE SameStepAutoresetWrapper
+    misordered = CapturePreResetWrapper(
+        _SameStepAutoresetWrapper(
+            gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=2)
+        )
+    )
+    misordered.reset(seed=0)
+    _, _, term1, trunc1, _ = misordered.step(1)
+    assert not (term1 or trunc1)
+    with pytest.raises(RuntimeError, match="incorrect wrapper ordering|underneath"):
+        misordered.step(1)
+    misordered.close()
+
+    # Preserves existing valid final_rgb if an outer CapturePreResetWrapper wraps an inner one
+    base = gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=2)
+    ref = gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=2)
+    base.reset(seed=0)
+    ref.reset(seed=0)
+    double_wrapped = CapturePreResetWrapper(CapturePreResetWrapper(base))
+    double_wrapped.step(1)
+    ref.step(1)
+    _, _, _, _, info = double_wrapped.step(1)
+    ref.step(1)
+    expected_final = ref.render()
+    assert np.array_equal(info["final_rgb"], expected_final)
+    double_wrapped.close()
+    ref.close()
+
+
 def test_minigrid_deterministic_seeded_runs() -> None:
     actions = [1, 2, 0, 2, 1, 2]
     a1 = MiniGridPixelAdapter(env_id="MiniGrid-DoorKey-5x5-v0", max_steps=12)

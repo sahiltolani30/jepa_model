@@ -160,13 +160,13 @@ def run_rollout_from_config(
     seed_state = seed_everything(config.seed)
 
     adapter = build_env_adapter(config.env)
+    store = EpisodeReplayStore(out_path / "replay")
     try:
         agent = RandomAgent(
             adapter.action_space_spec,
             seed=config.seed,
             include_goal=config.env.include_goal,
         )
-        store = EpisodeReplayStore(out_path / "replay")
         collector = RolloutCollector(logger=logger)
         summaries = collector.collect_episodes(
             adapter,
@@ -178,7 +178,9 @@ def run_rollout_from_config(
             save=True,
         )
         action_spec_dict = adapter.action_space_spec.to_dict()
+        num_transitions = len(store)
     finally:
+        store.close()
         adapter.close()
 
     save_run_metadata(
@@ -188,7 +190,7 @@ def run_rollout_from_config(
         extra={
             "run_id": resolved_run_id,
             "action_space_spec": action_spec_dict,
-            "num_transitions": len(store),
+            "num_transitions": num_transitions,
             "episodes": [asdict(s) for s in summaries],
         },
     )

@@ -26,17 +26,23 @@ Missing / unprovided source documents (not present in this repository; do not in
 
 ## Replay Storage & Masked Window Padding/Masking
 
-`EpisodeReplayStore` persists validated transition metadata in `transitions.jsonl` (keyed and isolated by `(env_id, run_id, episode_id, step_id)`) and deduplicated content-addressed RGB frames (`sha256_...`) in sharded compressed archives `frames/shard_00000.npz`, `frames/shard_00001.npz`, ... indexed by `frames/index.json` (with read fallback for legacy single-file `frames.npz`). Frames are loaded lazily via a bounded LRU cache (`max_cached_frames`).
+`EpisodeReplayStore` persists schema-validated transition metadata in `transitions.jsonl` (keyed and isolated by `(env_id, run_id, episode_id, step_id)`) and deduplicated content-addressed RGB frames (`sha256_...`) in sharded binary files under `frames/` (`shard_00000.bin`, ... indexed by `frames/index.json`):
+- `storage_format="packed_zlib"` (default): offset-indexed zlib-compressed binary frame records enabling O(1) single-frame reads via bounded open file handles without parsing a ZIP archive per cache miss.
+- `storage_format="mmap"`: offset-indexed uncompressed binary shards read via bounded `mmap` mappings for zero-decompression training throughput.
+- Read-only fallback is retained for legacy `shard_XXXXX.npz` and single-file `frames.npz` archives. Calling `save()` on an existing directory without `load()` raises `FileExistsError` by default (`mode="error"`), while `mode="append"` safely merges new non-colliding records and `mode="overwrite"` creates a timestamped backup under `backups/` (`backup=True`) before replacing data. All writes use temp files + `fsync` + `os.replace`.
 
-For episodes shorter than `window_size` or trailing segments near episode boundaries, `get_masked_window(start, window_size)` and `sample_masked_windows(window_size, batch_size, rng)` return `MaskedWindow` / `MaskedWindowBatch` without ever crossing `(env_id, run_id, episode_id)` boundaries or `terminated`/`truncated` transitions:
+Window indexing links transitions by `(env_id, run_id, episode_id)` sorted by `step_id` and verified with `next_obs_frame_id == obs_frame_id`, making window construction independent of insertion order (including interleaved multi-environment/multi-episode streams).
+
+For episodes shorter than `window_size` or trailing segments near episode boundaries, `get_masked_window(start, window_size)` and `sample_masked_windows(window_size, batch_size, rng, ...)` return `MaskedWindow` / `MaskedWindowBatch` (retaining `action_repeats`, `goal`/`goals`, `env_id`, `run_id`, `episode_id`, and `step_ids`) without crossing episode boundaries or mixing distinct observation resolutions:
 - Valid contiguous steps starting at `start` (length `1 <= L <= window_size`) occupy indices `0 .. L-1` with `valid_mask[..., :L] = True`.
 - Remaining tail positions `L .. window_size - 1` are **right-padded** with:
   - `obs_rgb`, `next_obs_rgb`: `0` (`uint8`, shape `(..., window_size, H, W, 3)`)
-  - `action_tokens`: `0` (`int64`, shape `(..., window_size)`)
+  - `action_tokens`, `action_repeats`: `0` (`int64`, shape `(..., window_size)`)
+  - `step_ids`: `-1` (`int64`, shape `(..., window_size)`)
   - `rewards`: `0.0` (`float32`, shape `(..., window_size)`)
-  - `terminated`, `truncated`: `False` (`bool`, shape `(..., window_size)`)
-  - `valid_mask`: `False` (`bool`, shape `(..., window_size)`)
-- `MaskedWindow.length` / `MaskedWindowBatch.lengths` (`int64`) record `L` (`== valid_mask.sum(axis=-1)`), so downstream loss and rollout code must mask out positions where `valid_mask` is `False`.
+  - `terminated`, `truncated`, `valid_mask`: `False` (`bool`, shape `(..., window_size)`)
+  - `goals` / `step_goals`: `None`
+- `sampling_mode`: `"full_or_episode_start"` (default, samples full-length windows `[0 .. L-W]` for `L >= W` and `[0]` for `L < W` to avoid oversampling short trailing fragments), `"episode_uniform"` (samples episodes uniformly before choosing a window start), or `"uniform_transition"` (samples uniformly across all transitions, including short tail fragments).
 
 ## Setup
 

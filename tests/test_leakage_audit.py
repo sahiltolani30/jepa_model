@@ -217,16 +217,18 @@ def test_episode_split_and_no_future_observation_access(tmp_path: Path) -> None:
     res = run_rollout_from_config(cfg, output_dir=tmp_path / "m0_run")
     store = EpisodeReplayStore.load(Path(res["output_dir"]) / "replay")
 
-    # Verify episode IDs form clean, non-overlapping train/test episode splits
-    episode_ids = sorted({rec.episode_id for rec in store.records})
+    # Verify episode IDs form clean, non-overlapping train/test episode splits without materializing frames
+    episode_ids = sorted({rec["episode_id"] for rec in store.metadata_records})
     assert len(episode_ids) == cfg.rollout.num_episodes
     split_idx = len(episode_ids) // 2
     train_eps = set(episode_ids[:split_idx])
     test_eps = set(episode_ids[split_idx:])
     assert train_eps.isdisjoint(test_eps)
+    assert store.cached_frame_count == 0
 
     # Verify AgentObservation exposes only current frame, never future frames
-    for rec in store.records:
+    for _ in store.iter_transitions():
         assert "next_obs" not in ALLOWED_OBSERVATION_FIELDS
         assert "future_obs" not in ALLOWED_OBSERVATION_FIELDS
+    store.close()
 

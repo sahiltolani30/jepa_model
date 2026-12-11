@@ -191,7 +191,7 @@ def test_window_indexing_uses_frame_id_continuity_and_cache_invalidation(tmp_pat
 
     starts = store.valid_window_starts(2)
     assert starts == []
-    assert 2 in store._window_cache
+    assert (2, None, None, None) in store._window_cache
 
     # Mutating returned list must not corrupt cached tuple
     starts.append(999)
@@ -214,7 +214,7 @@ def test_window_indexing_uses_frame_id_continuity_and_cache_invalidation(tmp_pat
         terminated=True,
         truncated=False,
     )
-    assert 2 not in store._window_cache
+    assert (2, None, None, None) not in store._window_cache
     assert store.valid_window_starts(2) == [1]
 
 
@@ -349,9 +349,9 @@ def test_sharded_storage_lazy_load_and_bounded_lru_cache(tmp_path: Path) -> None
 
     index = json.loads(idx_path.read_text(encoding="utf-8"))
     assert len(index) == 5
-    shard_files = sorted(p.name for p in store.frames_dir.glob("shard_*.npz"))
-    assert shard_files == ["shard_00000.npz", "shard_00001.npz", "shard_00002.npz"]
-    assert set(index.values()) == set(shard_files)
+    shard_files = sorted(p.name for p in store.frames_dir.glob("shard_*.bin"))
+    assert shard_files == ["shard_00000.bin", "shard_00001.bin", "shard_00002.bin"]
+    assert {entry["shard"] for entry in index.values()} == set(shard_files)
 
     # Lazy load must not populate the frame cache
     loaded = EpisodeReplayStore.load(replay_dir, shard_size=2, max_cached_frames=3)
@@ -375,6 +375,7 @@ def test_sharded_storage_lazy_load_and_bounded_lru_cache(tmp_path: Path) -> None
     # Accessing transitions also keeps cache bounded
     _ = loaded.get_window(0, 3)
     assert loaded.cached_frame_count <= 3
+    loaded.close()
 
 
 def test_incremental_save_does_not_rewrite_existing_shards(tmp_path: Path) -> None:
@@ -399,7 +400,7 @@ def test_incremental_save_does_not_rewrite_existing_shards(tmp_path: Path) -> No
     )
     store.save()
 
-    shard0 = store.frames_dir / "shard_00000.npz"
+    shard0 = store.frames_dir / "shard_00000.bin"
     assert shard0.exists()
     shard0_bytes_before = shard0.read_bytes()
     shard0_mtime_before = shard0.stat().st_mtime_ns
@@ -407,7 +408,7 @@ def test_incremental_save_does_not_rewrite_existing_shards(tmp_path: Path) -> No
     os.utime(shard0, ns=(shard0_mtime_before, shard0_mtime_before - 1_000_000_000))
     shard0_mtime_pinned = shard0.stat().st_mtime_ns
 
-    # Reload and append a new episode with new frames
+    # Reload and append across multiple add/save cycles
     reloaded = EpisodeReplayStore.load(replay_dir, shard_size=2)
     reloaded.add_transition(
         env_id="toy-v0",
@@ -426,16 +427,42 @@ def test_incremental_save_does_not_rewrite_existing_shards(tmp_path: Path) -> No
     )
     reloaded.save()
 
-    # Existing shard_00000.npz was NOT rewritten; new frames landed in shard_00001.npz
+    # Existing shard_00000.bin was NOT rewritten; new frames landed in shard_00001.bin
     assert shard0.stat().st_mtime_ns == shard0_mtime_pinned
     assert shard0.read_bytes() == shard0_bytes_before
-    shard1 = reloaded.frames_dir / "shard_00001.npz"
+    shard1 = reloaded.frames_dir / "shard_00001.bin"
     assert shard1.exists()
+    shard1_bytes_before = shard1.read_bytes()
+
+    # Third add/save cycle on the same loaded instance
+    f4, f5 = _solid_frame(55), _solid_frame(66)
+    reloaded.add_transition(
+        env_id="toy-v0",
+        run_id="r1",
+        episode_id=2,
+        step_id=0,
+        seed=2,
+        obs_rgb=f4,
+        next_obs_rgb=f5,
+        action_native=2,
+        action_token=2,
+        action_repeat=1,
+        reward=0.5,
+        terminated=True,
+        truncated=False,
+    )
+    reloaded.save()
+    assert shard0.read_bytes() == shard0_bytes_before
+    assert shard1.read_bytes() == shard1_bytes_before
+    assert (reloaded.frames_dir / "shard_00002.bin").exists()
+    reloaded.close()
 
     final = EpisodeReplayStore.load(replay_dir)
-    assert len(final) == 2
+    assert len(final) == 3
     assert np.array_equal(final.get_transition(0).obs_rgb, f0)
     assert np.array_equal(final.get_transition(1).obs_rgb, f2)
+    assert np.array_equal(final.get_transition(2).obs_rgb, f4)
+    final.close()
 
 
 def test_legacy_single_file_frames_npz_read_fallback(tmp_path: Path) -> None:
@@ -474,6 +501,30 @@ def test_legacy_single_file_frames_npz_read_fallback(tmp_path: Path) -> None:
     assert np.array_equal(rec.obs_rgb, f0)
     assert np.array_equal(rec.next_obs_rgb, f1)
     assert loaded.cached_frame_count == 2
+
+    # Saving after loading a legacy store must create a backup before migrating shards
+    f2 = _solid_frame(15)
+    loaded.add_transition(
+        env_id="toy-v0",
+        run_id="legacy",
+        episode_id=1,
+        step_id=0,
+        seed=1,
+        obs_rgb=f1,
+        next_obs_rgb=f2,
+        action_native=1,
+        action_token=1,
+        action_repeat=1,
+        reward=0.0,
+        terminated=True,
+        truncated=False,
+    )
+    loaded.save(backup=True)
+    loaded.close()
+    backups = list((replay_dir / "backups").glob("legacy_migration_*"))
+    assert len(backups) == 1
+    assert (backups[0] / "frames.npz").exists()
+    assert (backups[0] / "transitions.jsonl").exists()
 
 
 def test_masked_windows_for_short_and_variable_length_episodes(tmp_path: Path) -> None:
@@ -633,3 +684,289 @@ def test_collector_records_actual_step_action_repeat(tmp_path: Path) -> None:
     )
     assert len(store) == 1
     assert store.get_transition(0).action_repeat == 2
+    store.close()
+
+
+def test_save_to_existing_directory_without_load_safety_and_backups(tmp_path: Path) -> None:
+    replay_dir = tmp_path / "safe_save_replay"
+    f0, f1, f2, f3 = [_solid_frame(i) for i in (1, 2, 3, 4)]
+
+    store1 = EpisodeReplayStore(replay_dir, shard_size=2)
+    store1.add_transition(
+        env_id="toy-v0",
+        run_id="r0",
+        episode_id=0,
+        step_id=0,
+        seed=0,
+        obs_rgb=f0,
+        next_obs_rgb=f1,
+        action_native=0,
+        action_token=0,
+        action_repeat=1,
+        reward=0.0,
+        terminated=False,
+        truncated=False,
+    )
+    store1.save()
+    store1.close()
+
+    # Creating a fresh store without load() and calling default save() must fail loudly
+    store2 = EpisodeReplayStore(replay_dir, shard_size=2)
+    store2.add_transition(
+        env_id="toy-v0",
+        run_id="r0",
+        episode_id=0,
+        step_id=1,
+        seed=0,
+        obs_rgb=f1,
+        next_obs_rgb=f2,
+        action_native=1,
+        action_token=1,
+        action_repeat=1,
+        reward=1.0,
+        terminated=True,
+        truncated=False,
+    )
+    with pytest.raises(FileExistsError, match="already exists"):
+        store2.save()
+
+    # Original single record on disk must remain intact
+    check_before = EpisodeReplayStore.load(replay_dir)
+    assert len(check_before) == 1
+    check_before.close()
+
+    # Explicit mode="append" merges without colliding and preserves prior record
+    store2.save(mode="append")
+    store2.close()
+    after_append = EpisodeReplayStore.load(replay_dir)
+    assert len(after_append) == 2
+    assert np.array_equal(after_append.get_transition(0).obs_rgb, f0)
+    assert np.array_equal(after_append.get_transition(1).obs_rgb, f1)
+    assert after_append.valid_window_starts(2) == [0]
+    after_append.close()
+
+    # Appending a colliding (env_id, run_id, episode_id, step_id) must fail before modifying disk
+    store_collide = EpisodeReplayStore(replay_dir)
+    store_collide.add_transition(
+        env_id="toy-v0",
+        run_id="r0",
+        episode_id=0,
+        step_id=1,
+        seed=0,
+        obs_rgb=f1,
+        next_obs_rgb=f3,
+        action_native=0,
+        action_token=0,
+        action_repeat=1,
+        reward=0.0,
+        terminated=True,
+        truncated=False,
+    )
+    with pytest.raises(ValueError, match="duplicate transition key"):
+        store_collide.save(mode="append")
+    store_collide.close()
+
+    # Explicit mode="overwrite" with backup=True preserves backup before overwriting
+    store_overwrite = EpisodeReplayStore(replay_dir)
+    store_overwrite.add_transition(
+        env_id="toy-v0",
+        run_id="r_new",
+        episode_id=0,
+        step_id=0,
+        seed=9,
+        obs_rgb=f2,
+        next_obs_rgb=f3,
+        action_native=2,
+        action_token=2,
+        action_repeat=1,
+        reward=0.5,
+        terminated=True,
+        truncated=False,
+    )
+    store_overwrite.save(mode="overwrite", backup=True)
+    store_overwrite.close()
+
+    backups = list((replay_dir / "backups").glob("overwrite_*"))
+    assert len(backups) == 1
+    backed_up = EpisodeReplayStore.load(backups[0])
+    assert len(backed_up) == 2
+    backed_up.close()
+
+    reloaded_new = EpisodeReplayStore.load(replay_dir)
+    assert len(reloaded_new) == 1
+    assert reloaded_new.get_transition(0).run_id == "r_new"
+    reloaded_new.close()
+
+
+def test_interleaved_multi_env_and_out_of_order_windowing_and_filters(tmp_path: Path) -> None:
+    store = EpisodeReplayStore(tmp_path / "interleaved_replay")
+    a_frames = [_solid_frame(10 + i) for i in range(4)]
+    b_frames = [_solid_frame(50 + i) for i in range(3)]
+
+    # Insert interleaved across env-a (run-1, ep 0 & ep 1), env-b (run-1, ep 0), and out-of-order step_ids!
+    transitions = [
+        ("env-a", "run-1", 0, 0, a_frames[0], a_frames[1], False, False, 0),
+        ("env-b", "run-1", 0, 1, b_frames[1], b_frames[2], True, False, 1),   # ep B step 1 BEFORE step 0
+        ("env-a", "run-2", 0, 0, a_frames[0], a_frames[2], True, False, 2),
+        ("env-b", "run-1", 0, 0, b_frames[0], b_frames[1], False, False, 0),  # ep B step 0
+        ("env-a", "run-1", 0, 2, a_frames[2], a_frames[3], True, False, 2),   # ep A step 2 BEFORE step 1
+        ("env-a", "run-1", 0, 1, a_frames[1], a_frames[2], False, False, 1),  # ep A step 1
+    ]
+    for env_id, run_id, ep_id, step_id, obs, nxt, term, trunc, act in transitions:
+        store.add_transition(
+            env_id=env_id,
+            run_id=run_id,
+            episode_id=ep_id,
+            step_id=step_id,
+            seed=0,
+            obs_rgb=obs,
+            next_obs_rgb=nxt,
+            action_native=act,
+            action_token=act,
+            action_repeat=1,
+            reward=1.0 if term else 0.0,
+            terminated=term,
+            truncated=trunc,
+        )
+
+    # env-a/run-1/ep0 has 3 contiguous steps (indices 0, 5, 4); env-b/run-1/ep0 has 2 (indices 3, 1)
+    assert sorted(store.valid_window_starts(3)) == [0]
+    assert sorted(store.valid_window_starts(2)) == [0, 3, 5]
+    assert store.valid_window_starts(2, env_id="env-a", run_id="run-1") == [0, 5]
+    assert store.valid_window_starts(2, env_id="env-b") == [3]
+    assert store.valid_window_starts(2, env_id="env-a", run_id="run-2") == []
+
+    win_a3 = store.get_window(0, 3)
+    assert [r.step_id for r in win_a3] == [0, 1, 2]
+    assert all(r.env_id == "env-a" and r.run_id == "run-1" for r in win_a3)
+
+    win_b2 = store.get_window(3, 2)
+    assert [r.step_id for r in win_b2] == [0, 1]
+    assert all(r.env_id == "env-b" for r in win_b2)
+
+    masked_a = store.get_masked_window(0, 4)
+    assert masked_a.length == 3
+    assert masked_a.env_id == "env-a"
+    assert masked_a.run_id == "run-1"
+    assert masked_a.episode_id == 0
+    assert np.array_equal(masked_a.step_ids, np.array([0, 1, 2, -1], dtype=np.int64))
+    assert np.array_equal(masked_a.action_tokens, np.array([0, 1, 2, 0], dtype=np.int64))
+    store.close()
+
+
+def test_masked_window_metadata_mixed_resolutions_and_sampling_modes(tmp_path: Path) -> None:
+    store = EpisodeReplayStore(tmp_path / "mixed_res_replay", storage_format="mmap")
+    f4 = [_solid_frame(i, shape=(4, 4, 3)) for i in range(6)]
+    f6 = [_solid_frame(100 + i, shape=(6, 6, 3)) for i in range(3)]
+
+    # Long episode (len=5) on 4x4 with action_repeat=2 and goal
+    for s in range(5):
+        store.add_transition(
+            env_id="env-4x4",
+            run_id="r0",
+            episode_id=0,
+            step_id=s,
+            seed=0,
+            obs_rgb=f4[s],
+            next_obs_rgb=f4[s + 1],
+            action_native=s,
+            action_token=s,
+            action_repeat=2 if s < 4 else 1,
+            reward=float(s),
+            terminated=(s == 4),
+            truncated=False,
+            goal="reach goal",
+        )
+    # Short episode (len=2) on 4x4 with different goal
+    for s in range(2):
+        store.add_transition(
+            env_id="env-4x4",
+            run_id="r0",
+            episode_id=1,
+            step_id=s,
+            seed=1,
+            obs_rgb=f4[s],
+            next_obs_rgb=f4[s + 1],
+            action_native=s,
+            action_token=s,
+            action_repeat=3,
+            reward=0.5,
+            terminated=False,
+            truncated=(s == 1),
+            goal="short goal",
+        )
+    # Mixed 6x6 episode in another env
+    for s in range(2):
+        store.add_transition(
+            env_id="env-6x6",
+            run_id="r1",
+            episode_id=0,
+            step_id=s,
+            seed=2,
+            obs_rgb=f6[s],
+            next_obs_rgb=f6[s + 1],
+            action_native=0,
+            action_token=0,
+            action_repeat=1,
+            reward=0.0,
+            terminated=(s == 1),
+            truncated=False,
+            goal=None,
+        )
+
+    store.save()
+    loaded = EpisodeReplayStore.load(tmp_path / "mixed_res_replay", storage_format="mmap")
+
+    rng = np.random.default_rng(7)
+    # Unfiltered sampling across mixed resolutions must fail loudly before stacking
+    with pytest.raises(ValueError, match="Mixed observation resolutions"):
+        loaded.sample_masked_windows(window_size=3, batch_size=4, rng=rng)
+    with pytest.raises(ValueError, match="Mixed observation resolutions"):
+        loaded.sample_windows(window_size=2, batch_size=4, rng=rng)
+
+    # Filtered sampling by env_id succeeds and retains all metadata
+    batch = loaded.sample_masked_windows(
+        window_size=3,
+        batch_size=20,
+        rng=rng,
+        env_id="env-4x4",
+        sampling_mode="full_or_episode_start",
+    )
+    assert batch.obs_rgb.shape == (20, 3, 4, 4, 3)
+    assert batch.action_repeats.shape == (20, 3)
+    assert batch.step_ids.shape == (20, 3)
+    assert batch.episode_ids.shape == (20,)
+    assert len(batch.env_ids) == 20 and all(e == "env-4x4" for e in batch.env_ids)
+    assert len(batch.run_ids) == 20 and all(r == "r0" for r in batch.run_ids)
+    assert len(batch.goals) == 20
+    assert len(batch.step_goals) == 20
+    # In full_or_episode_start, ep0 produces only length=3 windows and ep1 produces length=2 (never length=1 tails!)
+    assert set(batch.lengths.tolist()).issubset({2, 3})
+    assert 1 not in set(batch.lengths.tolist())
+
+    # episode_uniform also avoids length=1 tails
+    batch_ep = loaded.sample_masked_windows(
+        window_size=3,
+        batch_size=30,
+        rng=rng,
+        env_id="env-4x4",
+        sampling_mode="episode_uniform",
+    )
+    assert set(batch_ep.lengths.tolist()) == {2, 3}
+
+    # Filter by obs_shape selects 6x6 cleanly
+    batch_6x6 = loaded.sample_masked_windows(
+        window_size=3,
+        batch_size=4,
+        rng=rng,
+        obs_shape=(6, 6, 3),
+    )
+    assert batch_6x6.obs_rgb.shape == (4, 3, 6, 6, 3)
+    assert all(e == "env-6x6" for e in batch_6x6.env_ids)
+    assert all(int(x) == 2 for x in batch_6x6.lengths)
+
+    # iter_transitions streams without populating full store cache beyond max_cached_frames
+    streamed = list(loaded.iter_transitions(env_id="env-6x6"))
+    assert len(streamed) == 2
+    assert all(rec.env_id == "env-6x6" for rec in streamed)
+    loaded.close()

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 from dataclasses import fields
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 import jsonschema
+from jsonschema import Draft202012Validator
 import numpy as np
 
 from acwl.contracts.types import ActionSpaceSpec, AgentObservation
@@ -76,13 +78,30 @@ def validate_action_token(action_token: int, spec: ActionSpaceSpec) -> int:
     return spec.to_token(native)
 
 
+@lru_cache(maxsize=8)
+def _cached_validator_for_json(schema_json: str) -> Draft202012Validator:
+    schema = json.loads(schema_json)
+    Draft202012Validator.check_schema(schema)
+    return Draft202012Validator(schema)
+
+
+def build_transition_validator(
+    schema: dict[str, Any] | None = None,
+) -> Draft202012Validator:
+    """Return a cached Draft 2020-12 validator for transition metadata."""
+    loaded_schema = schema or load_transition_schema()
+    return _cached_validator_for_json(json.dumps(loaded_schema, sort_keys=True))
+
+
 def validate_transition_metadata(
     metadata: dict[str, Any],
     schema: dict[str, Any] | None = None,
+    *,
+    validator: Draft202012Validator | None = None,
 ) -> None:
     """Validate serialized transition metadata against schemas/transition.schema.json."""
-    loaded_schema = schema or load_transition_schema()
-    jsonschema.validate(instance=metadata, schema=loaded_schema)
+    active_validator = validator or build_transition_validator(schema)
+    active_validator.validate(metadata)
 
 
 def assert_no_privileged_leakage(

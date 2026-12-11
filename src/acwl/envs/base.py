@@ -103,18 +103,30 @@ class CapturePreResetWrapper(gym.Wrapper[Any, Any, Any, Any]):
         obs, reward, terminated, truncated, info = self.env.step(action)
         info_dict = dict(info) if info is not None else {}
         if terminated or truncated:
-            frame = self.env.render()
-            if isinstance(frame, np.ndarray):
-                info_dict["final_rgb"] = np.ascontiguousarray(frame.copy())
-            elif (
-                isinstance(obs, np.ndarray)
-                and obs.ndim == 3
-                and obs.shape[2] == 3
-                and obs.dtype == np.uint8
-            ):
-                info_dict["final_rgb"] = np.ascontiguousarray(obs.copy())
+            # Detect incorrect wrapper ordering: an inner autoreset wrapper already
+            # reset the environment and populated final_observation/final_info.
+            if "final_observation" in info_dict or "final_info" in info_dict:
+                raise RuntimeError(
+                    "CapturePreResetWrapper detected post-reset keys "
+                    "('final_observation'/'final_info') from an inner wrapper; "
+                    "CapturePreResetWrapper must wrap the environment underneath "
+                    "(before) any same-step autoreset wrapper."
+                )
 
-            if self._capture_diagnostics:
+            # Never overwrite an already-captured valid final_rgb frame.
+            if "final_rgb" not in info_dict:
+                frame = self.env.render()
+                if isinstance(frame, np.ndarray):
+                    info_dict["final_rgb"] = np.ascontiguousarray(frame.copy())
+                elif (
+                    isinstance(obs, np.ndarray)
+                    and obs.ndim == 3
+                    and obs.shape[2] == 3
+                    and obs.dtype == np.uint8
+                ):
+                    info_dict["final_rgb"] = np.ascontiguousarray(obs.copy())
+
+            if self._capture_diagnostics and "final_diagnostics" not in info_dict:
                 final_diag = self._capture_final_diagnostics(obs, info_dict)
                 if final_diag is not None:
                     info_dict["final_diagnostics"] = final_diag

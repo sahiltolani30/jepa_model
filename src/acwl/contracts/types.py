@@ -47,21 +47,73 @@ def _validate_finite_number(value: Any, name: str) -> float:
     return fval
 
 
-def _serialize_action_native(action_native: Any) -> int | list[Any]:
-    """Convert action_native to JSON-serializable int or list."""
+def _validate_and_serialize_action_native(action_native: Any) -> int | list[int]:
+    """Validate and convert action_native to a JSON-serializable int or non-empty int list.
+
+    Explicitly rejects booleans (``bool``, ``np.bool_``), floating/fractional values
+    (``float``, ``np.floating``, float/fractional ndarrays), NaN, Inf, and empty arrays.
+    """
+    if isinstance(action_native, (bool, np.bool_)):
+        raise TypeError("action_native must be an integer or integer array, got bool")
+
+    if isinstance(action_native, (int, np.integer)):
+        return int(action_native)
+
+    if isinstance(action_native, (float, np.floating, complex, np.complexfloating)):
+        raise TypeError(
+            f"action_native must be an integer or integer array, got {type(action_native).__name__}"
+        )
+
     if isinstance(action_native, np.ndarray):
-        result = action_native.tolist()
-        if isinstance(result, list):
-            return result
-        return int(result)
+        if action_native.dtype == np.bool_:
+            raise TypeError("action_native ndarray must not have bool dtype")
+        if np.issubdtype(action_native.dtype, np.floating) or np.issubdtype(
+            action_native.dtype, np.complexfloating
+        ):
+            if not np.all(np.isfinite(action_native)):
+                raise ValueError("action_native ndarray must not contain NaN or Inf")
+            raise TypeError(
+                f"action_native ndarray must have integer dtype, got {action_native.dtype}"
+            )
+        if not np.issubdtype(action_native.dtype, np.integer):
+            raise TypeError(
+                f"action_native ndarray must have integer dtype, got {action_native.dtype}"
+            )
+        if action_native.ndim == 0:
+            return int(action_native.item())
+        if action_native.ndim != 1:
+            raise ValueError(
+                f"action_native ndarray must be 0D or 1D, got {action_native.ndim}D"
+            )
+        if action_native.size == 0:
+            raise ValueError("action_native ndarray must not be empty")
+        return [int(x) for x in action_native.tolist()]
+
     if isinstance(action_native, list):
-        return [
-            _serialize_action_native(item)
-            if isinstance(item, (list, np.ndarray, np.integer))
-            else (float(item) if isinstance(item, np.floating) else item)
-            for item in action_native
-        ]
-    return int(action_native)
+        if not action_native:
+            raise ValueError("action_native list must not be empty")
+        out: list[int] = []
+        for idx, item in enumerate(action_native):
+            if isinstance(item, (bool, np.bool_)):
+                raise TypeError(
+                    f"action_native[{idx}] must be an integer, got {type(item).__name__}"
+                )
+            if isinstance(item, (float, np.floating)):
+                if not np.isfinite(item):
+                    raise ValueError(f"action_native[{idx}] must be finite, got {item}")
+                raise TypeError(
+                    f"action_native[{idx}] must be an integer, got {type(item).__name__}"
+                )
+            if not isinstance(item, (int, np.integer)):
+                raise TypeError(
+                    f"action_native[{idx}] must be an integer, got {type(item).__name__}"
+                )
+            out.append(int(item))
+        return out
+
+    raise TypeError(
+        f"action_native must be int, np.integer, 1D integer list, or integer np.ndarray, got {type(action_native).__name__}"
+    )
 
 
 def _validate_rgb_frame(rgb: np.ndarray) -> np.ndarray:
@@ -303,14 +355,7 @@ class TransitionRecord:
         object.__setattr__(self, "next_obs_rgb", validated_next)
         _validate_non_empty_str(self.obs_frame_id, "obs_frame_id")
         _validate_non_empty_str(self.next_obs_frame_id, "next_obs_frame_id")
-        if isinstance(self.action_native, bool) or not isinstance(
-            self.action_native, (int, np.integer, list, np.ndarray)
-        ):
-            raise TypeError(
-                f"action_native must be int, np.integer, list, or np.ndarray, got {type(self.action_native).__name__}"
-            )
-        if isinstance(self.action_native, np.ndarray) and self.action_native.dtype == np.bool_:
-            raise TypeError("action_native ndarray must not have bool dtype")
+        _validate_and_serialize_action_native(self.action_native)
         object.__setattr__(
             self,
             "action_token",
@@ -345,7 +390,7 @@ class TransitionRecord:
             "obs_shape": list(self.obs_rgb.shape),
             "obs_dtype": str(self.obs_rgb.dtype),
             "channel_order": "RGB",
-            "action_native": _serialize_action_native(self.action_native),
+            "action_native": _validate_and_serialize_action_native(self.action_native),
             "action_token": int(self.action_token),
             "action_repeat": int(self.action_repeat),
             "reward": float(self.reward),

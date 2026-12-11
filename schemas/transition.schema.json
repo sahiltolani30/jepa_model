@@ -80,7 +80,18 @@
       "enum": ["RGB"]
     },
     "action_native": {
-      "type": ["integer", "array"]
+      "oneOf": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "integer"
+          }
+        }
+      ]
     },
     "action_token": {
       "type": "integer",

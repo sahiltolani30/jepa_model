@@ -186,6 +186,21 @@ def test_transition_record_strict_validation_and_action_native_variants() -> Non
         {"action_repeat": True},
         {"action_repeat": 0},
         {"action_native": True},
+        {"action_native": np.bool_(True)},
+        {"action_native": 1.5},
+        {"action_native": np.float32(1.0)},
+        {"action_native": np.array(1.5)},
+        {"action_native": np.array([1.5, 2.0], dtype=np.float32)},
+        {"action_native": [1.5, 2.0]},
+        {"action_native": [True, False]},
+        {"action_native": np.array([True, False], dtype=np.bool_)},
+        {"action_native": [float("nan")]},
+        {"action_native": [float("inf")]},
+        {"action_native": np.array([np.nan], dtype=np.float64)},
+        {"action_native": np.array([-np.inf], dtype=np.float64)},
+        {"action_native": []},
+        {"action_native": np.array([], dtype=np.int64)},
+        {"action_native": np.array([[1, 2]], dtype=np.int64)},
         {"terminated": 1},
         {"truncated": 0},
         {"run_id": ""},
@@ -235,6 +250,14 @@ def test_transition_record_strict_validation_and_action_native_variants() -> Non
         meta = rec.metadata_dict()
         assert meta["run_id"] == "run_abc"
         validate_transition_metadata(meta, schema=schema)
+
+    # JSON schema must independently reject boolean/float arrays in action_native
+    bad_meta = rec.metadata_dict()
+    for bad_native in ([True, False], [1.5], [], True, 1.5):
+        candidate = dict(bad_meta)
+        candidate["action_native"] = bad_native
+        with pytest.raises(Exception):
+            validate_transition_metadata(candidate, schema=schema)
 
 
 def test_config_strict_type_validation_rejects_coercion(tmp_path: Path) -> None:
