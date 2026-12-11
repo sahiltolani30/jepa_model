@@ -156,6 +156,23 @@ class DeterministicToyEnv(gym.Env[np.ndarray, int]):
         return self._render_frame()
 
 
+def _has_explicit_render_mode(env: gym.Env[Any, Any]) -> bool:
+    """Return True if an env (or wrapped env) defines render_mode outside gym.Env defaults."""
+    visited: set[int] = set()
+    curr: Any = env
+    while curr is not None and id(curr) not in visited:
+        visited.add(id(curr))
+        if "render_mode" in getattr(curr, "__dict__", {}):
+            return True
+        for cls in type(curr).__mro__:
+            if cls in (gym.Env, gym.Wrapper, object):
+                continue
+            if "render_mode" in cls.__dict__:
+                return True
+        curr = getattr(curr, "env", None)
+    return False
+
+
 class ToyEnvAdapter(GymnasiumPixelAdapter):
     """Normalized pixel-only adapter for DeterministicToyEnv."""
 
@@ -181,11 +198,12 @@ class ToyEnvAdapter(GymnasiumPixelAdapter):
                     "Cannot specify 'grid_size', 'max_steps', 'cell_px', or 'randomize_goal' "
                     "when passing an explicit 'env' instance."
                 )
-            render_mode = getattr(env, "render_mode", None)
-            if render_mode is not None and render_mode != "rgb_array":
-                raise ValueError(
-                    f"Injected env must have render_mode='rgb_array' (or None if unset), got {render_mode!r}."
-                )
+            if _has_explicit_render_mode(env):
+                render_mode = getattr(env, "render_mode", None)
+                if render_mode != "rgb_array":
+                    raise ValueError(
+                        f"Injected env must have render_mode='rgb_array', got {render_mode!r}."
+                    )
             target_env = env
         else:
             target_env = DeterministicToyEnv(

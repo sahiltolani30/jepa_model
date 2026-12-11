@@ -2,6 +2,7 @@
 
 from acwl.data.collector import RolloutCollector, build_env_adapter, run_rollout_from_config
 from acwl.data.storage import (
+    EpisodeKey,
     EpisodeReplayStore,
     MaskedWindow,
     MaskedWindowBatch,
@@ -9,6 +10,7 @@ from acwl.data.storage import (
 )
 
 __all__ = [
+    "EpisodeKey",
     "EpisodeReplayStore",
     "MaskedWindow",
     "MaskedWindowBatch",

@@ -16,6 +16,7 @@ from acwl.contracts.validation import (
     FORBIDDEN_PRIVILEGED_KEYS,
     assert_no_privileged_leakage,
 )
+from acwl.envs.base import CapturePreResetWrapper
 from acwl.envs.minigrid_env import MiniGridPixelAdapter
 from acwl.envs.toy_env import ToyEnvAdapter
 
@@ -361,4 +362,140 @@ def test_episode_split_and_no_future_observation_access(tmp_path: Path) -> None:
     assert streamed_count == len(store)
     assert saw_distinct_next_frame
     store.close()
+
+
+_MISSING = object()
+
+
+class _LeakingOuterInfoAutoresetWrapper(gym.Wrapper[Any, Any, Any, Any]):
+    """Simulates same-step autoreset where outer_info carries next-episode mission/goal."""
+
+    def __init__(
+        self,
+        env: gym.Env[Any, Any],
+        *,
+        final_info_value: Any = _MISSING,
+        use_rgb_final_obs: bool = False,
+    ) -> None:
+        super().__init__(env)
+        self._final_info_value = final_info_value
+        self._use_rgb_final_obs = use_rgb_final_obs
+
+    def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        info_dict = dict(info) if info is not None else {}
+        if terminated or truncated:
+            final_rgb = info_dict.pop("final_rgb", None)
+            if final_rgb is None:
+                frame = self.env.render()
+                if isinstance(frame, np.ndarray):
+                    final_rgb = np.ascontiguousarray(frame.copy())
+            reset_obs, reset_info = self.env.reset()
+            out_info = dict(reset_info) if reset_info is not None else {}
+            out_info["mission"] = "LEAKED_NEXT_EPISODE_MISSION"
+            out_info["goal"] = "LEAKED_NEXT_EPISODE_GOAL"
+            out_info["final_observation"] = final_rgb if self._use_rgb_final_obs else None
+            if self._final_info_value is not _MISSING:
+                out_info["final_info"] = self._final_info_value
+            if final_rgb is not None:
+                out_info["final_rgb"] = final_rgb
+            return reset_obs, float(reward), bool(terminated), bool(truncated), out_info
+        return obs, float(reward), bool(terminated), bool(truncated), info_dict
+
+
+def test_autoreset_with_include_goal_never_leaks_next_episode_mission() -> None:
+    # (a) final_info=None, missing, or non-dict must never leak outer_info['mission'] / ['goal'].
+    for final_info_val in (None, _MISSING, "bad"):
+        adapter = MiniGridPixelAdapter(
+            env_id="MiniGrid-Empty-5x5-v0",
+            include_goal=True,
+            env=_LeakingOuterInfoAutoresetWrapper(
+                CapturePreResetWrapper(
+                    gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=2)
+                ),
+                final_info_value=final_info_val,
+                use_rgb_final_obs=False,
+            ),
+        )
+        try:
+            r0 = adapter.reset(seed=0, episode_id=0)
+            initial_goal = r0.observation.goal
+            assert isinstance(initial_goal, str) and initial_goal
+            adapter.step(1)
+            s_final = adapter.step(1)
+            assert s_final.truncated is True
+            assert_no_privileged_leakage(s_final.observation, include_goal=True)
+            assert s_final.observation.goal == initial_goal
+            assert s_final.observation.to_model_input(include_goal=True)["goal"] == initial_goal
+            assert "LEAKED_NEXT_EPISODE" not in (s_final.observation.goal or "")
+        finally:
+            adapter.close()
+
+    # (b) RGB np.ndarray final_observation without 'mission' preserves _current_goal.
+    rgb_adapter = MiniGridPixelAdapter(
+        env_id="MiniGrid-Empty-5x5-v0",
+        include_goal=True,
+        env=_LeakingOuterInfoAutoresetWrapper(
+            CapturePreResetWrapper(
+                gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=2)
+            ),
+            final_info_value=None,
+            use_rgb_final_obs=True,
+        ),
+    )
+    try:
+        r0 = rgb_adapter.reset(seed=0, episode_id=0)
+        initial_goal = r0.observation.goal
+        assert isinstance(initial_goal, str) and initial_goal
+        rgb_adapter.step(1)
+        s_final = rgb_adapter.step(1)
+        assert s_final.truncated is True
+        assert_no_privileged_leakage(s_final.observation, include_goal=True)
+        assert s_final.observation.goal == initial_goal
+    finally:
+        rgb_adapter.close()
+
+    # (c) Legitimate final_info={'mission': 'pre-reset mission'} is preserved without leaking outer_info.
+    legit_adapter = MiniGridPixelAdapter(
+        env_id="MiniGrid-Empty-5x5-v0",
+        include_goal=True,
+        env=_LeakingOuterInfoAutoresetWrapper(
+            CapturePreResetWrapper(
+                gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=2)
+            ),
+            final_info_value={"mission": "pre-reset mission"},
+            use_rgb_final_obs=False,
+        ),
+    )
+    try:
+        legit_adapter.reset(seed=0, episode_id=0)
+        legit_adapter.step(1)
+        s_final = legit_adapter.step(1)
+        assert s_final.truncated is True
+        assert_no_privileged_leakage(s_final.observation, include_goal=True)
+        assert s_final.observation.goal == "pre-reset mission"
+    finally:
+        legit_adapter.close()
+
+    # With include_goal=False, goal must stay None despite final_info and outer_info missions.
+    no_goal_adapter = MiniGridPixelAdapter(
+        env_id="MiniGrid-Empty-5x5-v0",
+        include_goal=False,
+        env=_LeakingOuterInfoAutoresetWrapper(
+            CapturePreResetWrapper(
+                gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=2)
+            ),
+            final_info_value={"mission": "pre-reset mission"},
+            use_rgb_final_obs=False,
+        ),
+    )
+    try:
+        no_goal_adapter.reset(seed=0, episode_id=0)
+        no_goal_adapter.step(1)
+        s_final = no_goal_adapter.step(1)
+        assert s_final.truncated is True
+        assert_no_privileged_leakage(s_final.observation, include_goal=False)
+        assert s_final.observation.goal is None
+    finally:
+        no_goal_adapter.close()
 

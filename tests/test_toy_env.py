@@ -166,11 +166,11 @@ def test_legacy_gym_compatibility_wrapper_preserves_terminated_vs_truncated() ->
 
 
 class _DummyRenderModeEnv(gym.Env[np.ndarray, int]):
-    def __init__(self, render_mode: str | None) -> None:
+    def __init__(self, render_mode: str | None, *, explicit_attr: bool = False) -> None:
         super().__init__()
         self.action_space = gym.spaces.Discrete(2)
         self.observation_space = gym.spaces.Box(0, 255, shape=(4, 4, 3), dtype=np.uint8)
-        if render_mode is not None:
+        if explicit_attr or render_mode is not None:
             self.render_mode = render_mode
 
     def reset(
@@ -210,6 +210,10 @@ def test_toy_adapter_rejects_conflicting_env_params_and_invalid_render_mode() ->
     bad_rm_env = _DummyRenderModeEnv(render_mode="human")
     with pytest.raises(ValueError, match="render_mode='rgb_array'"):
         ToyEnvAdapter(env=bad_rm_env)
+
+    explicit_none_rm_env = _DummyRenderModeEnv(render_mode=None, explicit_attr=True)
+    with pytest.raises(ValueError, match="render_mode='rgb_array'"):
+        ToyEnvAdapter(env=explicit_none_rm_env)
 
     unset_rm_env = _DummyRenderModeEnv(render_mode=None)
     unset_adapter = ToyEnvAdapter(env=unset_rm_env)

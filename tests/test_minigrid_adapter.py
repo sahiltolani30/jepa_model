@@ -484,3 +484,119 @@ def test_minigrid_same_step_autoreset_preserves_goal_with_capture_and_partial_fi
         assert s2.observation.goal is None
     finally:
         no_goal_adapter.close()
+
+
+_MISSING = object()
+
+
+class _EdgeCaseAutoresetWrapper(gym.Wrapper[Any, Any, Any, Any]):
+    """Configurable same-step autoreset wrapper for testing final_observation/final_info edge cases."""
+
+    def __init__(
+        self,
+        env: gym.Env[Any, Any],
+        *,
+        final_info_value: Any = _MISSING,
+        use_rgb_final_obs: bool = False,
+    ) -> None:
+        super().__init__(env)
+        self._final_info_value = final_info_value
+        self._use_rgb_final_obs = use_rgb_final_obs
+
+    def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        info_dict = dict(info) if info is not None else {}
+        if terminated or truncated:
+            final_rgb = info_dict.pop("final_rgb", None)
+            if final_rgb is None:
+                frame = self.env.render()
+                if isinstance(frame, np.ndarray):
+                    final_rgb = np.ascontiguousarray(frame.copy())
+            reset_obs, reset_info = self.env.reset()
+            out_info = dict(reset_info) if reset_info is not None else {}
+            out_info["mission"] = "next episode mission"
+            out_info["goal"] = "next episode goal"
+            out_info["final_observation"] = final_rgb if self._use_rgb_final_obs else None
+            if self._final_info_value is not _MISSING:
+                out_info["final_info"] = self._final_info_value
+            if final_rgb is not None:
+                out_info["final_rgb"] = final_rgb
+            return reset_obs, float(reward), bool(terminated), bool(truncated), out_info
+        return obs, float(reward), bool(terminated), bool(truncated), info_dict
+
+
+def test_minigrid_same_step_autoreset_never_leaks_outer_info_goal() -> None:
+    # (a) final_info=None, missing, or non-dict must NOT fall back to outer_info['mission']; preserves _current_goal.
+    for final_info_val in (None, _MISSING, "bad"):
+        adapter = MiniGridPixelAdapter(
+            env_id="MiniGrid-Empty-5x5-v0",
+            include_goal=True,
+            env=_EdgeCaseAutoresetWrapper(
+                CapturePreResetWrapper(
+                    gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=2)
+                ),
+                final_info_value=final_info_val,
+                use_rgb_final_obs=False,
+            ),
+        )
+        try:
+            r0 = adapter.reset(seed=0, episode_id=0)
+            initial_goal = r0.observation.goal
+            assert isinstance(initial_goal, str) and initial_goal
+            assert initial_goal != "next episode mission"
+            s1 = adapter.step(1)
+            assert not s1.episode_ended
+            s2 = adapter.step(1)
+            assert s2.truncated is True
+            assert s2.observation.goal == initial_goal
+        finally:
+            adapter.close()
+
+    # (b) RGB np.ndarray final_observation without 'mission' preserves _current_goal.
+    for final_info_val in (None, _MISSING, {}):
+        rgb_adapter = MiniGridPixelAdapter(
+            env_id="MiniGrid-Empty-5x5-v0",
+            include_goal=True,
+            env=_EdgeCaseAutoresetWrapper(
+                CapturePreResetWrapper(
+                    gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=2)
+                ),
+                final_info_value=final_info_val,
+                use_rgb_final_obs=True,
+            ),
+        )
+        try:
+            r0 = rgb_adapter.reset(seed=0, episode_id=0)
+            initial_goal = r0.observation.goal
+            assert isinstance(initial_goal, str) and initial_goal
+            rgb_adapter.step(1)
+            s2 = rgb_adapter.step(1)
+            assert s2.truncated is True
+            assert s2.observation.goal == initial_goal
+        finally:
+            rgb_adapter.close()
+
+    # (c) Legitimate final_info={'mission': 'pre-reset mission'} (and 'goal') preserves legitimate final goal.
+    for final_info_val, expected_goal in [
+        ({"mission": "pre-reset mission"}, "pre-reset mission"),
+        ({"goal": "pre-reset goal"}, "pre-reset goal"),
+    ]:
+        legit_adapter = MiniGridPixelAdapter(
+            env_id="MiniGrid-Empty-5x5-v0",
+            include_goal=True,
+            env=_EdgeCaseAutoresetWrapper(
+                CapturePreResetWrapper(
+                    gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=2)
+                ),
+                final_info_value=final_info_val,
+                use_rgb_final_obs=False,
+            ),
+        )
+        try:
+            legit_adapter.reset(seed=0, episode_id=0)
+            legit_adapter.step(1)
+            s2 = legit_adapter.step(1)
+            assert s2.truncated is True
+            assert s2.observation.goal == expected_goal
+        finally:
+            legit_adapter.close()

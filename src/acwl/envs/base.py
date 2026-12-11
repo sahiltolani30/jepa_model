@@ -303,7 +303,7 @@ class GymnasiumPixelAdapter(ABC):
             autoreset_detected=autoreset_detected,
         )
         goal = self._extract_goal(raw_obs) if self._include_goal else None
-        if self._include_goal and goal is None and autoreset_detected and raw_obs is None:
+        if self._include_goal and goal is None and is_final_step:
             for key in ("mission", "goal"):
                 candidate = info.get(key)
                 if isinstance(candidate, str):
@@ -411,7 +411,7 @@ class GymnasiumPixelAdapter(ABC):
             final_info = (
                 dict(raw_final_info)
                 if isinstance(raw_final_info, dict)
-                else outer_info
+                else {}
             )
         else:
             final_obs = raw_obs

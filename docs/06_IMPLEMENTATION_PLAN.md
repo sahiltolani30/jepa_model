@@ -125,4 +125,6 @@ Acceptance:
 
 ## First task to assign to a coding agent
 
-“Implement M0 and M1 only. Before coding, read README and docs 00, 01, 03, 06 and 07. Return a proposed file tree and dependency plan, then implement the smallest working vertical slice: Gymnasium adapter, deterministic toy test environment, pixel-only MiniGrid adapter, random agent rollout, replay record schema, and tests for leakage/episode boundaries. Do not create placeholder JEPA, memory, graph, Qwen or planning modules. Run the tests and report exact commands/results, changed files, unresolved compatibility questions and next milestone.”
+> Note: **M0** and **M1** are complete. For **M2+** tasks, all specification documents (`docs/00_PROJECT_BRIEF.md` through `docs/07_CODING_AGENT_RULES.md`) are now present in `docs/`; the prompt below is preserved as the historical M0/M1 kickoff reference.
+
+“Implement M0 and M1 only. Before coding, read `README.md` and `docs/00_PROJECT_BRIEF.md`, `docs/01_ARCHITECTURE.md`, `docs/03_ENVIRONMENT_AND_DATA_CONTRACT.md`, `docs/06_IMPLEMENTATION_PLAN.md`, and `docs/07_CODING_AGENT_RULES.md`. Return a proposed file tree and dependency plan, then implement the smallest working vertical slice: Gymnasium adapter, deterministic toy test environment, pixel-only MiniGrid adapter, random agent rollout, replay record schema, and tests for leakage/episode boundaries. Do not create placeholder JEPA, memory, graph, Qwen or planning modules. Run the tests and report exact commands/results, changed files, unresolved compatibility questions and next milestone.”

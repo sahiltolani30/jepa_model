@@ -13,11 +13,11 @@ import tempfile
 import uuid
 import zlib
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, BinaryIO, Literal
+from typing import Any, BinaryIO, Literal, TypeVar
 
 import numpy as np
 
@@ -34,6 +34,8 @@ _RECORD_HAS_RUN_ID = any(f.name == "run_id" for f in fields(TransitionRecord))
 _NPZ_SHARD_RE = re.compile(r"^shard_(\d+)\.npz$")
 _BIN_SHARD_RE = re.compile(r"^shard_(\d+)\.bin$")
 
+EpisodeKey = tuple[str, str, int]
+_SplitItemT = TypeVar("_SplitItemT", int, EpisodeKey)
 StorageFormat = Literal["packed_zlib", "mmap"]
 SaveMode = Literal["error", "append", "overwrite"]
 SamplingMode = Literal[
@@ -49,6 +51,8 @@ _WindowCacheKey = tuple[
     tuple[int, int, int] | None,
     frozenset[int] | None,
     frozenset[int] | None,
+    frozenset[EpisodeKey] | None,
+    frozenset[EpisodeKey] | None,
 ]
 
 
@@ -91,6 +95,78 @@ def _normalize_episode_ids(
             )
         normalized.add(int(item))
     return frozenset(normalized)
+
+
+def _normalize_episode_keys(
+    values: Iterable[EpisodeKey] | None,
+    name: str,
+) -> frozenset[EpisodeKey] | None:
+    if values is None:
+        return None
+    if isinstance(values, (str, bytes, bool, int, np.integer, np.bool_)):
+        raise TypeError(
+            f"{name} must be an iterable of (env_id, run_id, episode_id) tuples, "
+            f"got {type(values).__name__}"
+        )
+    normalized: set[EpisodeKey] = set()
+    for item in values:
+        if not isinstance(item, tuple) or len(item) != 3:
+            raise TypeError(
+                f"{name} elements must be (env_id, run_id, episode_id) tuples, "
+                f"got {type(item).__name__}"
+            )
+        ep_env_id, ep_run_id, ep_id = item
+        if not isinstance(ep_env_id, str) or not isinstance(ep_run_id, str):
+            raise TypeError(
+                f"{name} elements must have (str, str, int) types, "
+                f"got ({type(ep_env_id).__name__}, {type(ep_run_id).__name__}, {type(ep_id).__name__})"
+            )
+        if isinstance(ep_id, (bool, np.bool_)) or not isinstance(
+            ep_id, (int, np.integer)
+        ):
+            raise TypeError(
+                f"{name} episode_id must be an integer, got {type(ep_id).__name__}"
+            )
+        normalized.add((ep_env_id, ep_run_id, int(ep_id)))
+    return frozenset(normalized)
+
+
+def _validate_split_params(val_fraction: float, seed: int) -> tuple[float, int]:
+    if isinstance(val_fraction, (bool, np.bool_)) or not isinstance(
+        val_fraction, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError(
+            f"val_fraction must be a float, got {type(val_fraction).__name__}"
+        )
+    vf = float(val_fraction)
+    if not math.isfinite(vf) or vf < 0.0 or vf > 1.0:
+        raise ValueError(f"val_fraction must be in [0.0, 1.0], got {val_fraction!r}")
+    resolved_seed = _validate_positive_int(seed, "seed", minimum=0)
+    return vf, resolved_seed
+
+
+def _split_sorted_sequence(
+    items: Sequence[_SplitItemT],
+    *,
+    val_fraction: float,
+    seed: int,
+) -> tuple[tuple[_SplitItemT, ...], tuple[_SplitItemT, ...]]:
+    vf, resolved_seed = _validate_split_params(val_fraction, seed)
+    n = len(items)
+    if n == 0:
+        return (), ()
+    if vf == 0.0:
+        return tuple(items), ()
+    if vf == 1.0:
+        return (), tuple(items)
+    n_val = 0 if n == 1 else min(n - 1, max(1, int(round(n * vf))))
+
+    rng = np.random.default_rng(resolved_seed)
+    perm = rng.permutation(n)
+    shuffled = [items[int(i)] for i in perm]
+    val_items = tuple(sorted(shuffled[:n_val]))
+    train_items = tuple(sorted(shuffled[n_val:]))
+    return train_items, val_items
 
 
 def _freeze_array(arr: np.ndarray) -> np.ndarray:
@@ -239,7 +315,8 @@ class EpisodeReplayStore:
         self._legacy_frame_keys: set[str] = set()
 
         # Cached valid start indices keyed by
-        # (window_size, env_id, run_id, obs_shape, episode_ids, exclude_episode_ids).
+        # (window_size, env_id, run_id, obs_shape, episode_ids, exclude_episode_ids,
+        #  episode_keys, exclude_episode_keys).
         self._window_cache: dict[_WindowCacheKey, tuple[int, ...]] = {}
         self._window_set_cache: dict[_WindowCacheKey, frozenset[int]] = {}
 
@@ -324,10 +401,14 @@ class EpisodeReplayStore:
         run_id: str | None = None,
         episode_ids: Iterable[int] | None = None,
         exclude_episode_ids: Iterable[int] | None = None,
+        episode_keys: Iterable[EpisodeKey] | None = None,
+        exclude_episode_keys: Iterable[EpisodeKey] | None = None,
     ) -> Iterator[TransitionRecord]:
         """Stream TransitionRecords one at a time without materializing the full dataset in RAM."""
         include_set = _normalize_episode_ids(episode_ids, "episode_ids")
         exclude_set = _normalize_episode_ids(exclude_episode_ids, "exclude_episode_ids")
+        include_keys = _normalize_episode_keys(episode_keys, "episode_keys")
+        exclude_keys = _normalize_episode_keys(exclude_episode_keys, "exclude_episode_keys")
 
         def _iter() -> Iterator[TransitionRecord]:
             for meta in self._meta_records:
@@ -339,6 +420,11 @@ class EpisodeReplayStore:
                 if include_set is not None and ep_id not in include_set:
                     continue
                 if exclude_set is not None and ep_id in exclude_set:
+                    continue
+                stream_key: EpisodeKey = (str(meta["env_id"]), str(meta["run_id"]), ep_id)
+                if include_keys is not None and stream_key not in include_keys:
+                    continue
+                if exclude_keys is not None and stream_key in exclude_keys:
                     continue
                 yield self._build_record_from_meta(meta)
 
@@ -658,12 +744,12 @@ class EpisodeReplayStore:
         )
 
     def cleanup_staging(self) -> list[Path]:
-        """Remove stale ``.staging_*`` directories under ``root_dir``."""
+        """Remove stale ``.staging_*`` and ``.rollback_*`` directories under ``root_dir``."""
         removed: list[Path] = []
         if not self._root_dir.exists():
             return removed
         for entry in self._root_dir.iterdir():
-            if entry.name.startswith(".staging_"):
+            if entry.name.startswith((".staging_", ".rollback_")):
                 if entry.is_dir():
                     shutil.rmtree(entry, ignore_errors=True)
                 else:
@@ -955,6 +1041,11 @@ class EpisodeReplayStore:
             - ``"append"``: safely load/validate existing keys and append only new data.
             - ``"overwrite"``: stage full replacement under ``.staging_*`` first, then
               atomically swap with optional timestamped backup under ``backups/``.
+              Also safely resets an uncommitted directory left behind if an external
+              ``SIGKILL`` interrupted an initial ``save()`` between writing
+              ``frames/index.json`` and ``transitions.jsonl`` (whereas default
+              ``mode="error"`` raises ``FileExistsError`` so partial state is never
+              silently discarded).
         backup:
             When ``True`` (default), create a timestamped backup under ``backups/`` before
             ``overwrite`` or legacy ``frames.npz`` migration.
@@ -1198,6 +1289,25 @@ class EpisodeReplayStore:
             return []
         return [self.get_transition(i) for i in self._episodes[matching_streams[0]]]
 
+    def train_val_episode_key_split(
+        self,
+        *,
+        val_fraction: float = 0.2,
+        seed: int = 0,
+        env_id: str | None = None,
+        run_id: str | None = None,
+    ) -> tuple[tuple[EpisodeKey, ...], tuple[EpisodeKey, ...]]:
+        """Deterministically split composite ``(env_id, run_id, episode_id)`` keys into disjoint train and validation tuples."""
+        _validate_split_params(val_fraction, seed)
+        self._ensure_episode_links_clean()
+        keys = sorted(
+            key
+            for key in self._episode_chains
+            if (env_id is None or key[0] == env_id)
+            and (run_id is None or key[1] == run_id)
+        )
+        return _split_sorted_sequence(keys, val_fraction=val_fraction, seed=seed)
+
     def train_val_episode_split(
         self,
         *,
@@ -1206,42 +1316,31 @@ class EpisodeReplayStore:
         env_id: str | None = None,
         run_id: str | None = None,
     ) -> tuple[tuple[int, ...], tuple[int, ...]]:
-        """Deterministically split episode IDs into disjoint train and validation tuples."""
-        if isinstance(val_fraction, (bool, np.bool_)) or not isinstance(
-            val_fraction, (int, float, np.integer, np.floating)
-        ):
-            raise TypeError(
-                f"val_fraction must be a float, got {type(val_fraction).__name__}"
-            )
-        vf = float(val_fraction)
-        if not math.isfinite(vf) or vf < 0.0 or vf > 1.0:
-            raise ValueError(f"val_fraction must be in [0.0, 1.0], got {val_fraction!r}")
-        resolved_seed = _validate_positive_int(seed, "seed", minimum=0)
+        """Deterministically split single-stream episode IDs into disjoint train and validation tuples.
 
+        Raises ``ValueError`` when multiple ``(env_id, run_id)`` streams match so
+        identical ``episode_id`` values from different runs/envs cannot collide across
+        splits; pass ``env_id`` and ``run_id`` or use ``train_val_episode_key_split()``.
+        """
+        _validate_split_params(val_fraction, seed)
         self._ensure_episode_links_clean()
-        ep_ids = sorted(
-            {
-                ep_id
-                for (ep_env_id, ep_run_id, ep_id) in self._episode_chains
-                if (env_id is None or ep_env_id == env_id)
-                and (run_id is None or ep_run_id == run_id)
-            }
+        matching_keys = sorted(
+            key
+            for key in self._episode_chains
+            if (env_id is None or key[0] == env_id)
+            and (run_id is None or key[1] == run_id)
         )
-        n = len(ep_ids)
-        if n == 0:
-            return (), ()
-        if vf == 0.0:
-            return tuple(ep_ids), ()
-        if vf == 1.0:
-            return (), tuple(ep_ids)
-        n_val = 0 if n == 1 else min(n - 1, max(1, int(round(n * vf))))
-
-        rng = np.random.default_rng(resolved_seed)
-        perm = rng.permutation(n)
-        shuffled = [ep_ids[int(i)] for i in perm]
-        val_eps = tuple(sorted(shuffled[:n_val]))
-        train_eps = tuple(sorted(shuffled[n_val:]))
-        return train_eps, val_eps
+        matching_streams = sorted(
+            {(ep_env_id, ep_run_id) for (ep_env_id, ep_run_id, _) in matching_keys}
+        )
+        if len(matching_streams) > 1:
+            raise ValueError(
+                "train_val_episode_split() cannot safely split across multiple "
+                f"(env_id, run_id) streams {matching_streams}; pass env_id and run_id "
+                "to narrow to a single stream or use train_val_episode_key_split()"
+            )
+        ep_ids = sorted({ep_id for (_, _, ep_id) in matching_keys})
+        return _split_sorted_sequence(ep_ids, val_fraction=val_fraction, seed=seed)
 
     def _filtered_episode_chains(
         self,
@@ -1251,11 +1350,15 @@ class EpisodeReplayStore:
         obs_shape: tuple[int, int, int] | None = None,
         episode_ids: Iterable[int] | None = None,
         exclude_episode_ids: Iterable[int] | None = None,
-    ) -> list[tuple[tuple[str, str, int], list[list[int]]]]:
+        episode_keys: Iterable[EpisodeKey] | None = None,
+        exclude_episode_keys: Iterable[EpisodeKey] | None = None,
+    ) -> list[tuple[EpisodeKey, list[list[int]]]]:
         include_set = _normalize_episode_ids(episode_ids, "episode_ids")
         exclude_set = _normalize_episode_ids(exclude_episode_ids, "exclude_episode_ids")
+        include_keys = _normalize_episode_keys(episode_keys, "episode_keys")
+        exclude_keys = _normalize_episode_keys(exclude_episode_keys, "exclude_episode_keys")
         self._ensure_episode_links_clean()
-        grouped: list[tuple[tuple[str, str, int], list[list[int]]]] = []
+        grouped: list[tuple[EpisodeKey, list[list[int]]]] = []
         for stream_key in sorted(self._episode_chains.keys()):
             ep_env_id, ep_run_id, ep_id = stream_key
             if env_id is not None and ep_env_id != env_id:
@@ -1265,6 +1368,10 @@ class EpisodeReplayStore:
             if include_set is not None and ep_id not in include_set:
                 continue
             if exclude_set is not None and ep_id in exclude_set:
+                continue
+            if include_keys is not None and stream_key not in include_keys:
+                continue
+            if exclude_keys is not None and stream_key in exclude_keys:
                 continue
             matching_chains: list[list[int]] = []
             for chain in self._episode_chains[stream_key]:
@@ -1287,6 +1394,8 @@ class EpisodeReplayStore:
         obs_shape: tuple[int, int, int] | None = None,
         episode_ids: Iterable[int] | None = None,
         exclude_episode_ids: Iterable[int] | None = None,
+        episode_keys: Iterable[EpisodeKey] | None = None,
+        exclude_episode_keys: Iterable[EpisodeKey] | None = None,
     ) -> list[list[int]]:
         return [
             chain
@@ -1296,6 +1405,8 @@ class EpisodeReplayStore:
                 obs_shape=obs_shape,
                 episode_ids=episode_ids,
                 exclude_episode_ids=exclude_episode_ids,
+                episode_keys=episode_keys,
+                exclude_episode_keys=exclude_episode_keys,
             )
             for chain in ep_chains
         ]
@@ -1325,10 +1436,14 @@ class EpisodeReplayStore:
         obs_shape: tuple[int, int, int] | None = None,
         episode_ids: Iterable[int] | None = None,
         exclude_episode_ids: Iterable[int] | None = None,
+        episode_keys: Iterable[EpisodeKey] | None = None,
+        exclude_episode_keys: Iterable[EpisodeKey] | None = None,
     ) -> tuple[int, ...]:
         w = _validate_positive_int(window_size, "window_size", minimum=1)
         include_set = _normalize_episode_ids(episode_ids, "episode_ids")
         exclude_set = _normalize_episode_ids(exclude_episode_ids, "exclude_episode_ids")
+        include_keys = _normalize_episode_keys(episode_keys, "episode_keys")
+        exclude_keys = _normalize_episode_keys(exclude_episode_keys, "exclude_episode_keys")
         cache_key: _WindowCacheKey = (
             w,
             env_id,
@@ -1336,6 +1451,8 @@ class EpisodeReplayStore:
             obs_shape,
             include_set,
             exclude_set,
+            include_keys,
+            exclude_keys,
         )
         if cache_key in self._window_cache:
             return self._window_cache[cache_key]
@@ -1346,6 +1463,8 @@ class EpisodeReplayStore:
             obs_shape=obs_shape,
             episode_ids=include_set,
             exclude_episode_ids=exclude_set,
+            episode_keys=include_keys,
+            exclude_episode_keys=exclude_keys,
         )
         starts: list[int] = []
         for chain in chains:
@@ -1366,6 +1485,8 @@ class EpisodeReplayStore:
         obs_shape: tuple[int, int, int] | None = None,
         episode_ids: Iterable[int] | None = None,
         exclude_episode_ids: Iterable[int] | None = None,
+        episode_keys: Iterable[EpisodeKey] | None = None,
+        exclude_episode_keys: Iterable[EpisodeKey] | None = None,
     ) -> list[int]:
         """Return start indices for fixed-length windows independent of insertion order."""
         return list(
@@ -1376,6 +1497,8 @@ class EpisodeReplayStore:
                 obs_shape=obs_shape,
                 episode_ids=episode_ids,
                 exclude_episode_ids=exclude_episode_ids,
+                episode_keys=episode_keys,
+                exclude_episode_keys=exclude_episode_keys,
             )
         )
 
@@ -1394,12 +1517,13 @@ class EpisodeReplayStore:
     def get_window(self, start: int, window_size: int) -> list[TransitionRecord]:
         """Return a contiguous transition window without crossing episode boundaries."""
         w = _validate_positive_int(window_size, "window_size", minimum=1)
+        s = _validate_positive_int(start, "start", minimum=0)
         self._compute_valid_window_starts(w)
-        if start not in self._window_set_cache[(w, None, None, None, None, None)]:
+        if s not in self._window_set_cache[(w, None, None, None, None, None, None, None)]:
             raise ValueError(
-                f"Window starting at {start} of length {w} is invalid or crosses an episode boundary"
+                f"Window starting at {s} of length {w} is invalid or crosses an episode boundary"
             )
-        indices = self._follow_chain(start, w)
+        indices = self._follow_chain(s, w)
         return [self.get_transition(i) for i in indices]
 
     def sample_windows(
@@ -1413,6 +1537,8 @@ class EpisodeReplayStore:
         obs_shape: tuple[int, int, int] | None = None,
         episode_ids: Iterable[int] | None = None,
         exclude_episode_ids: Iterable[int] | None = None,
+        episode_keys: Iterable[EpisodeKey] | None = None,
+        exclude_episode_keys: Iterable[EpisodeKey] | None = None,
     ) -> list[list[TransitionRecord]]:
         """Sample fixed-length windows guaranteed to lie within single episodes."""
         w = _validate_positive_int(window_size, "window_size", minimum=1)
@@ -1424,6 +1550,8 @@ class EpisodeReplayStore:
             obs_shape=obs_shape,
             episode_ids=episode_ids,
             exclude_episode_ids=exclude_episode_ids,
+            episode_keys=episode_keys,
+            exclude_episode_keys=exclude_episode_keys,
         )
         if not valid_starts:
             raise ValueError(
@@ -1511,6 +1639,8 @@ class EpisodeReplayStore:
         obs_shape: tuple[int, int, int] | None = None,
         episode_ids: Iterable[int] | None = None,
         exclude_episode_ids: Iterable[int] | None = None,
+        episode_keys: Iterable[EpisodeKey] | None = None,
+        exclude_episode_keys: Iterable[EpisodeKey] | None = None,
         sampling_mode: SamplingMode = "full_or_episode_start",
     ) -> MaskedWindowBatch:
         """Sample a batch of right-padded single-episode windows with explicit ``valid_mask``.
@@ -1549,6 +1679,8 @@ class EpisodeReplayStore:
             obs_shape=obs_shape,
             episode_ids=episode_ids,
             exclude_episode_ids=exclude_episode_ids,
+            episode_keys=episode_keys,
+            exclude_episode_keys=exclude_episode_keys,
         )
         if not grouped:
             raise ValueError("No transitions available for sample_masked_windows")

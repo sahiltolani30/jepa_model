@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -36,9 +37,13 @@ def _validate_non_empty_str(value: Any, name: str) -> str:
 
 
 def _validate_finite_number(value: Any, name: str) -> float:
-    """Validate a finite numeric scalar, explicitly rejecting booleans."""
-    if isinstance(value, bool):
-        raise TypeError(f"{name} must be a finite number, got bool")
+    """Validate a finite numeric scalar, explicitly rejecting booleans and complex numbers."""
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be a finite number, got {type(value).__name__}")
+    if isinstance(value, (complex, np.complexfloating)):
+        raise TypeError(
+            f"{name} must be a real finite number, got {type(value).__name__}"
+        )
     if not isinstance(value, (int, float, np.number)):
         raise TypeError(f"{name} must be a finite number, got {type(value).__name__}")
     fval = float(value)
@@ -242,10 +247,23 @@ class ActionSpaceSpec:
             )
         object.__setattr__(self, "n", _validate_int(self.n, "n", min_value=1))
         object.__setattr__(self, "start", _validate_int(self.start, "start"))
-        if self.action_names and len(self.action_names) != self.n:
-            raise ValueError(
-                f"action_names length ({len(self.action_names)}) must match n ({self.n})"
+        if isinstance(self.action_names, (str, bytes, bytearray)) or not isinstance(
+            self.action_names, Sequence
+        ):
+            raise TypeError(
+                f"action_names must be a sequence of str, got {type(self.action_names).__name__}"
             )
+        names_tuple = tuple(self.action_names)
+        for idx, name in enumerate(names_tuple):
+            if not isinstance(name, str):
+                raise TypeError(
+                    f"action_names[{idx}] must be str, got {type(name).__name__}"
+                )
+        if names_tuple and len(names_tuple) != self.n:
+            raise ValueError(
+                f"action_names length ({len(names_tuple)}) must match n ({self.n})"
+            )
+        object.__setattr__(self, "action_names", names_tuple)
 
     @classmethod
     def from_gym_space(
@@ -261,9 +279,9 @@ class ActionSpaceSpec:
         n = int(space.n)
         start = int(getattr(space, "start", 0))
         if action_names is None:
-            names = tuple(f"action_{i}" for i in range(n))
+            names: Any = tuple(f"action_{i}" for i in range(n))
         else:
-            names = tuple(str(name) for name in action_names)
+            names = action_names
         return cls(space_type="Discrete", n=n, start=start, action_names=names)
 
     def to_native(self, action_token: int) -> int:

@@ -15,6 +15,7 @@ import pytest
 from acwl.agents import RandomAgent
 from acwl.contracts.types import ActionSpaceSpec, AgentObservation
 from acwl.data import (
+    EpisodeKey,
     EpisodeReplayStore,
     MaskedWindow,
     MaskedWindowBatch,
@@ -191,7 +192,7 @@ def test_window_indexing_uses_frame_id_continuity_and_cache_invalidation(tmp_pat
 
     starts = store.valid_window_starts(2)
     assert starts == []
-    assert (2, None, None, None, None, None) in store._window_cache
+    assert (2, None, None, None, None, None, None, None) in store._window_cache
 
     # Mutating returned list must not corrupt cached tuple
     starts.append(999)
@@ -214,7 +215,7 @@ def test_window_indexing_uses_frame_id_continuity_and_cache_invalidation(tmp_pat
         terminated=True,
         truncated=False,
     )
-    assert (2, None, None, None, None, None) not in store._window_cache
+    assert (2, None, None, None, None, None, None, None) not in store._window_cache
     assert store.valid_window_starts(2) == [1]
 
 
@@ -1487,3 +1488,228 @@ def test_gap_isolation_equal_episode_weight_and_terminal_coverage(tmp_path: Path
     assert np.any(batch_unif.terminated[:, 0])
     assert np.any(batch_unif.truncated[:, 0])
     store.close()
+
+
+def test_single_and_multi_run_episode_key_splitting_and_filters(tmp_path: Path) -> None:
+    # Single-run store: train_val_episode_split and train_val_episode_key_split agree
+    single = EpisodeReplayStore(tmp_path / "single_run")
+    for ep in range(5):
+        _add_linear_episode(
+            single,
+            env_id="env_a",
+            run_id="run-1",
+            episode_id=ep,
+            steps=[0, 1, 2],
+            frame_base=ep * 10,
+        )
+    tr_ids, va_ids = single.train_val_episode_split(val_fraction=0.4, seed=7)
+    tr_keys, va_keys = single.train_val_episode_key_split(val_fraction=0.4, seed=7)
+    assert tr_keys == tuple(("env_a", "run-1", ep) for ep in tr_ids)
+    assert va_keys == tuple(("env_a", "run-1", ep) for ep in va_ids)
+    single.close()
+
+    # Multi-run / multi-env store with overlapping episode_ids (0, 1, 2)
+    store = EpisodeReplayStore(tmp_path / "multi_run")
+    store_rev = EpisodeReplayStore(tmp_path / "multi_run_rev")
+    specs: list[tuple[EpisodeKey, int]] = [
+        (("env_a", "run-1", 0), 10),
+        (("env_a", "run-1", 1), 20),
+        (("env_a", "run-1", 2), 30),
+        (("env_a", "run-2", 0), 40),
+        (("env_a", "run-2", 1), 50),
+        (("env_a", "run-2", 2), 60),
+        (("env_b", "run-1", 0), 70),
+        (("env_b", "run-1", 1), 80),
+        (("env_b", "run-1", 2), 90),
+    ]
+    for (env_id, run_id, ep_id), fbase in specs:
+        _add_linear_episode(
+            store,
+            env_id=env_id,
+            run_id=run_id,
+            episode_id=ep_id,
+            steps=[0, 1, 2, 3],
+            frame_base=fbase,
+        )
+    for (env_id, run_id, ep_id), fbase in reversed(specs):
+        _add_linear_episode(
+            store_rev,
+            env_id=env_id,
+            run_id=run_id,
+            episode_id=ep_id,
+            steps=[0, 1, 2, 3],
+            frame_base=fbase,
+        )
+
+    # train_val_episode_split() must fail loudly on ambiguous multi-run / multi-env stores
+    with pytest.raises(ValueError, match="train_val_episode_key_split"):
+        store.train_val_episode_split(val_fraction=0.2, seed=0)
+    with pytest.raises(ValueError, match="train_val_episode_key_split"):
+        store.train_val_episode_split(val_fraction=0.2, seed=0, env_id="env_a")
+
+    # Narrowing to a single (env_id, run_id) stream succeeds (and env_b has only run-1)
+    tr_a1, va_a1 = store.train_val_episode_split(
+        val_fraction=0.34, seed=11, env_id="env_a", run_id="run-1"
+    )
+    assert set(tr_a1) | set(va_a1) == {0, 1, 2}
+    assert set(tr_a1).isdisjoint(set(va_a1))
+    tr_b, va_b = store.train_val_episode_split(val_fraction=0.34, seed=11, env_id="env_b")
+    assert set(tr_b) | set(va_b) == {0, 1, 2}
+
+    # train_val_episode_key_split() keeps (env_a, run-1, ep) and (env_a, run-2, ep) distinct & deterministic
+    train_keys, val_keys = store.train_val_episode_key_split(val_fraction=0.33, seed=42)
+    train_keys_2, val_keys_2 = store.train_val_episode_key_split(val_fraction=0.33, seed=42)
+    train_keys_rev, val_keys_rev = store_rev.train_val_episode_key_split(val_fraction=0.33, seed=42)
+    assert (train_keys, val_keys) == (train_keys_2, val_keys_2) == (train_keys_rev, val_keys_rev)
+    assert len(train_keys) == 6 and len(val_keys) == 3
+    all_expected_keys = {k for k, _ in specs}
+    assert set(train_keys).isdisjoint(set(val_keys))
+    assert set(train_keys) | set(val_keys) == all_expected_keys
+
+    # Confirm identical episode_ids from different runs can appear in opposite splits without colliding
+    # Also explicitly test forced split where (env_a, run-1, 0) is train and (env_a, run-2, 0) is val
+    explicit_val: tuple[EpisodeKey, ...] = (("env_a", "run-2", 0), ("env_b", "run-1", 1))
+    explicit_train: tuple[EpisodeKey, ...] = tuple(sorted(all_expected_keys - set(explicit_val)))
+
+    for tr_set, va_set in ((train_keys, val_keys), (explicit_train, explicit_val)):
+        tr_win_batch = store.sample_masked_windows(
+            window_size=2,
+            batch_size=36,
+            rng=np.random.default_rng(1),
+            episode_keys=tr_set,
+        )
+        va_win_batch = store.sample_masked_windows(
+            window_size=2,
+            batch_size=36,
+            rng=np.random.default_rng(2),
+            episode_keys=va_set,
+        )
+        sampled_tr_keys = {
+            (e, r, int(ep))
+            for e, r, ep in zip(
+                tr_win_batch.env_ids, tr_win_batch.run_ids, tr_win_batch.episode_ids.tolist()
+            )
+        }
+        sampled_va_keys = {
+            (e, r, int(ep))
+            for e, r, ep in zip(
+                va_win_batch.env_ids, va_win_batch.run_ids, va_win_batch.episode_ids.tolist()
+            )
+        }
+        assert sampled_tr_keys.issubset(set(tr_set))
+        assert sampled_va_keys.issubset(set(va_set))
+        assert sampled_tr_keys.isdisjoint(sampled_va_keys)
+
+        sw_tr = store.sample_windows(
+            window_size=2,
+            batch_size=24,
+            rng=np.random.default_rng(3),
+            episode_keys=tr_set,
+        )
+        sw_va = store.sample_windows(
+            window_size=2,
+            batch_size=24,
+            rng=np.random.default_rng(4),
+            episode_keys=va_set,
+        )
+        sw_tr_keys = {(rec.env_id, rec.run_id, rec.episode_id) for win in sw_tr for rec in win}
+        sw_va_keys = {(rec.env_id, rec.run_id, rec.episode_id) for win in sw_va for rec in win}
+        assert sw_tr_keys.issubset(set(tr_set))
+        assert sw_va_keys.issubset(set(va_set))
+        assert sw_tr_keys.isdisjoint(sw_va_keys)
+
+        it_tr_keys = {
+            (rec.env_id, rec.run_id, rec.episode_id)
+            for rec in store.iter_transitions(episode_keys=tr_set)
+        }
+        it_va_keys = {
+            (rec.env_id, rec.run_id, rec.episode_id)
+            for rec in store.iter_transitions(episode_keys=va_set)
+        }
+        assert it_tr_keys == set(tr_set)
+        assert it_va_keys == set(va_set)
+        assert it_tr_keys.isdisjoint(it_va_keys)
+
+        # exclude_episode_keys matches complementary include set
+        assert store.valid_window_starts(2, episode_keys=tr_set) == store.valid_window_starts(
+            2, exclude_episode_keys=va_set
+        )
+        assert {
+            (rec.env_id, rec.run_id, rec.episode_id)
+            for rec in store.iter_transitions(exclude_episode_keys=va_set)
+        } == set(tr_set)
+
+    # Validation of episode_keys / exclude_episode_keys rejects malformed items & bool episode_id
+    for bad_keys in (
+        "env_a",
+        ("env_a", "run-1", 0),
+        [("env_a", "run-1")],
+        [(123, "run-1", 0)],
+        [("env_a", 456, 0)],
+        [("env_a", "run-1", True)],
+        [("env_a", "run-1", np.bool_(False))],
+        [("env_a", "run-1", 1.5)],
+    ):
+        with pytest.raises(TypeError):
+            store.valid_window_starts(2, episode_keys=bad_keys)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            store.iter_transitions(exclude_episode_keys=bad_keys)  # type: ignore[arg-type]
+
+    store.close()
+    store_rev.close()
+
+
+def test_minor_storage_validations_rollback_cleanup_and_sigkill_overwrite_recovery(
+    tmp_path: Path,
+) -> None:
+    # 1. get_window rejects bool/np.bool_ and negative start indices
+    store = EpisodeReplayStore(tmp_path / "minor_checks")
+    _add_linear_episode(store, episode_id=0, steps=[0, 1, 2], frame_base=10)
+    with pytest.raises(TypeError, match="start must be an integer"):
+        store.get_window(True, 2)  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="start must be an integer"):
+        store.get_window(np.bool_(False), 2)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="start must be >= 0"):
+        store.get_window(-1, 2)
+
+    store.save()
+    store.close()
+
+    # 2. cleanup_staging() removes stale .rollback_* alongside .staging_* (and load() invokes it)
+    replay_dir = tmp_path / "minor_checks"
+    stale_staging = replay_dir / ".staging_abc"
+    stale_rollback = replay_dir / ".rollback_def"
+    stale_staging.mkdir()
+    stale_rollback.mkdir()
+    (stale_staging / "tmp.txt").write_text("x", encoding="utf-8")
+    (stale_rollback / "old.txt").write_text("y", encoding="utf-8")
+
+    reloaded = EpisodeReplayStore.load(replay_dir)
+    assert not stale_staging.exists()
+    assert not stale_rollback.exists()
+    reloaded.close()
+
+    stale_rollback2 = replay_dir / ".rollback_ghi"
+    stale_rollback2.mkdir()
+    removed = EpisodeReplayStore(replay_dir).cleanup_staging()
+    assert stale_rollback2 in removed
+    assert not stale_rollback2.exists()
+
+    # 3. Simulated SIGKILL between frames/index.json and transitions.jsonl on initial save():
+    # mode="error" raises FileExistsError rather than silently discarding partial artifacts,
+    # while mode="overwrite" safely resets the uncommitted directory.
+    sigkill_dir = tmp_path / "sigkill_initial"
+    (sigkill_dir / "frames").mkdir(parents=True)
+    (sigkill_dir / "frames" / "index.json").write_text("{}", encoding="utf-8")
+
+    s_err = EpisodeReplayStore(sigkill_dir)
+    _add_linear_episode(s_err, episode_id=0, steps=[0, 1], frame_base=20)
+    with pytest.raises(FileExistsError, match="already exists"):
+        s_err.save()
+    s_err.save(mode="overwrite", backup=False)
+    s_err.close()
+
+    recovered = EpisodeReplayStore.load(sigkill_dir)
+    assert len(recovered) == 2
+    assert recovered.valid_window_starts(2) == [0]
+    recovered.close()

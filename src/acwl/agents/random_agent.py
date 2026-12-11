@@ -22,9 +22,18 @@ class RandomAgent:
             raise TypeError(
                 f"Expected ActionSpaceSpec, got {type(action_space_spec).__name__}"
             )
+        if isinstance(seed, (bool, np.bool_)) or not isinstance(seed, (int, np.integer)):
+            raise TypeError(f"seed must be an integer, got {type(seed).__name__}")
+        seed_val = int(seed)
+        if seed_val < 0:
+            raise ValueError(f"seed must be >= 0, got {seed_val}")
+        if not isinstance(include_goal, bool):
+            raise TypeError(
+                f"include_goal must be a bool, got {type(include_goal).__name__}"
+            )
         self._action_space_spec = action_space_spec
         self._include_goal = include_goal
-        self._rng = np.random.default_rng(seed)
+        self._rng = np.random.default_rng(seed_val)
 
     @property
     def action_space_spec(self) -> ActionSpaceSpec:
