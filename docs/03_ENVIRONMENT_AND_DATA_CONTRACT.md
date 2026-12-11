@@ -63,7 +63,7 @@ Preserve the final observation before autoreset. When `truncated=True`, store th
 ## 5. Transition storage
 
 Each stored record must contain at least:
-- `env_id`, `episode_id`, `step_id`, `seed`;
+- `env_id`, `run_id`, `episode_id`, `step_id`, `seed`;
 - current RGB observation and next RGB observation (or content-addressed frame IDs);
 - native action plus a normalized/action-token representation;
 - reward, `terminated`, `truncated`;

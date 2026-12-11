@@ -4,13 +4,17 @@ This file is the operating contract for autonomous coding agents working in this
 
 ## 1. Required reading
 
-Before editing code, read:
+Before editing code, read the authoritative documents:
 - `README.md`;
 - `docs/00_PROJECT_BRIEF.md`;
 - `docs/01_ARCHITECTURE.md`;
 - `docs/02_MATHEMATICAL_SPEC.md`;
 - `docs/03_ENVIRONMENT_AND_DATA_CONTRACT.md`;
+- `docs/04_MODEL_SELECTION.md`;
+- `docs/05_TRAINING_AND_EVALUATION.md`;
 - the current milestone in `docs/06_IMPLEMENTATION_PLAN.md`.
+
+Note: Concrete model/hyperparameter defaults tagged `[PROPOSAL — requires approval before freezing]` in `docs/04_MODEL_SELECTION.md` and `docs/05_TRAINING_AND_EVALUATION.md` must be confirmed or tuned via a pilot run and frozen before final evaluation (see `docs/00_PROJECT_BRIEF.md` §6).
 
 ## 2. Work in small vertical slices
 
@@ -35,7 +39,7 @@ Before editing code, read:
 ## 4. Scientific integrity
 
 - Never claim a feature works because a class or function exists.
-- Never claim “understanding,” “causal discovery,” “transfer” or “human-like reasoning” without the corresponding held-out test in `docs/05_TRAINING_AND_EVALUATION.md`.
+- Never claim “understanding,” “causal discovery,” “transfer” or “human-like reasoning” without the corresponding held-out evaluation and baselines defined in `docs/00_PROJECT_BRIEF.md`, `docs/02_MATHEMATICAL_SPEC.md`, `docs/05_TRAINING_AND_EVALUATION.md`, and `docs/06_IMPLEMENTATION_PLAN.md`.
 - Do not tune on the final test set.
 - Do not omit a baseline because it performs better.
 - Do not present training loss alone as evidence of performance.
@@ -80,7 +84,7 @@ A task is done only when:
 ```text
 You are implementing the ACWL research prototype. Read README.md and the relevant docs before editing.
 Implement ONLY milestone [Mx] from docs/06_IMPLEMENTATION_PLAN.md.
-Follow docs/02_MATHEMATICAL_SPEC.md and docs/03_ENVIRONMENT_AND_DATA_CONTRACT.md.
+Follow docs/01_ARCHITECTURE.md, docs/02_MATHEMATICAL_SPEC.md, docs/03_ENVIRONMENT_AND_DATA_CONTRACT.md, docs/04_MODEL_SELECTION.md, and docs/05_TRAINING_AND_EVALUATION.md.
 Do not add future modules, hidden rules, privileged state inputs, or unrequested dependencies.
 First inspect the existing code and propose a concise implementation plan. Then implement, add tests, run the exact tests, and report changed files, commands/results, limitations and the next smallest task.
 If a requirement is ambiguous or conflicts with the current code, stop and explain the conflict rather than silently inventing an interpretation.
