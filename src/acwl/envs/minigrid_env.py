@@ -55,7 +55,20 @@ class MiniGridPixelAdapter(GymnasiumPixelAdapter):
         env_kwargs: dict[str, Any] | None = None,
         env: gym.Env[Any, Any] | None = None,
     ) -> None:
+        if env_kwargs is not None and "render_mode" in env_kwargs:
+            raise ValueError(
+                "env_kwargs must not specify 'render_mode'; MiniGridPixelAdapter requires render_mode='rgb_array'."
+            )
         if env is not None:
+            if max_steps is not None or env_kwargs is not None:
+                raise ValueError(
+                    "Cannot specify 'max_steps' or 'env_kwargs' when passing an explicit 'env' instance."
+                )
+            render_mode = getattr(env, "render_mode", None)
+            if render_mode != "rgb_array":
+                raise ValueError(
+                    f"Injected env must have render_mode='rgb_array', got {render_mode!r}."
+                )
             target_env = env
         else:
             kwargs = dict(env_kwargs) if env_kwargs else {}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import mmap
 import os
 import re
@@ -12,7 +13,7 @@ import tempfile
 import uuid
 import zlib
 from collections import OrderedDict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -35,7 +36,20 @@ _BIN_SHARD_RE = re.compile(r"^shard_(\d+)\.bin$")
 
 StorageFormat = Literal["packed_zlib", "mmap"]
 SaveMode = Literal["error", "append", "overwrite"]
-SamplingMode = Literal["full_or_episode_start", "episode_uniform", "uniform_transition"]
+SamplingMode = Literal[
+    "full_or_episode_start",
+    "episode_uniform",
+    "episode_uniform_all_starts",
+    "uniform_transition",
+]
+_WindowCacheKey = tuple[
+    int,
+    str | None,
+    str | None,
+    tuple[int, int, int] | None,
+    frozenset[int] | None,
+    frozenset[int] | None,
+]
 
 
 def compute_frame_id(rgb: np.ndarray) -> str:
@@ -59,6 +73,24 @@ def _validate_run_id(run_id: str) -> str:
     if not isinstance(run_id, str) or not run_id:
         raise ValueError("run_id must be a non-empty string")
     return run_id
+
+
+def _normalize_episode_ids(
+    values: Iterable[int] | None,
+    name: str,
+) -> frozenset[int] | None:
+    if values is None:
+        return None
+    if isinstance(values, (str, bytes, bool, int, np.integer, np.bool_)):
+        raise TypeError(f"{name} must be an iterable of integers, got {type(values).__name__}")
+    normalized: set[int] = set()
+    for item in values:
+        if isinstance(item, (bool, np.bool_)) or not isinstance(item, (int, np.integer)):
+            raise TypeError(
+                f"{name} elements must be integers, got {type(item).__name__}"
+            )
+        normalized.add(int(item))
+    return frozenset(normalized)
 
 
 def _freeze_array(arr: np.ndarray) -> np.ndarray:
@@ -166,7 +198,8 @@ class EpisodeReplayStore:
                 f"storage_format must be 'packed_zlib' or 'mmap', got {storage_format!r}"
             )
         self._root_dir = Path(root_dir)
-        self._schema = load_transition_schema(schema_path)
+        self._schema_path: Path | None = Path(schema_path) if schema_path is not None else None
+        self._schema = load_transition_schema(self._schema_path)
         self._validator = build_transition_validator(self._schema)
         self._shard_size = _validate_positive_int(shard_size, "shard_size", minimum=1)
         self._max_cached_frames = _validate_positive_int(
@@ -205,15 +238,10 @@ class EpisodeReplayStore:
         self._legacy_frames_mode: bool = False
         self._legacy_frame_keys: set[str] = set()
 
-        # Cached valid start indices keyed by (window_size, env_id, run_id, obs_shape).
-        self._window_cache: dict[
-            tuple[int, str | None, str | None, tuple[int, int, int] | None],
-            tuple[int, ...],
-        ] = {}
-        self._window_set_cache: dict[
-            tuple[int, str | None, str | None, tuple[int, int, int] | None],
-            frozenset[int],
-        ] = {}
+        # Cached valid start indices keyed by
+        # (window_size, env_id, run_id, obs_shape, episode_ids, exclude_episode_ids).
+        self._window_cache: dict[_WindowCacheKey, tuple[int, ...]] = {}
+        self._window_set_cache: dict[_WindowCacheKey, frozenset[int]] = {}
 
     def close(self) -> None:
         """Close any cached binary shard file handles and memory mappings."""
@@ -294,14 +322,27 @@ class EpisodeReplayStore:
         *,
         env_id: str | None = None,
         run_id: str | None = None,
+        episode_ids: Iterable[int] | None = None,
+        exclude_episode_ids: Iterable[int] | None = None,
     ) -> Iterator[TransitionRecord]:
         """Stream TransitionRecords one at a time without materializing the full dataset in RAM."""
-        for meta in self._meta_records:
-            if env_id is not None and meta["env_id"] != env_id:
-                continue
-            if run_id is not None and meta["run_id"] != run_id:
-                continue
-            yield self._build_record_from_meta(meta)
+        include_set = _normalize_episode_ids(episode_ids, "episode_ids")
+        exclude_set = _normalize_episode_ids(exclude_episode_ids, "exclude_episode_ids")
+
+        def _iter() -> Iterator[TransitionRecord]:
+            for meta in self._meta_records:
+                if env_id is not None and meta["env_id"] != env_id:
+                    continue
+                if run_id is not None and meta["run_id"] != run_id:
+                    continue
+                ep_id = int(meta["episode_id"])
+                if include_set is not None and ep_id not in include_set:
+                    continue
+                if exclude_set is not None and ep_id in exclude_set:
+                    continue
+                yield self._build_record_from_meta(meta)
+
+        return _iter()
 
     def _invalidate_window_cache(self) -> None:
         self._window_cache.clear()
@@ -609,6 +650,38 @@ class EpisodeReplayStore:
                     return True
         return False
 
+    def _has_committed_store_on_disk(self) -> bool:
+        return (
+            self.transitions_path.exists()
+            or self.frames_index_path.exists()
+            or self.frames_path.exists()
+        )
+
+    def cleanup_staging(self) -> list[Path]:
+        """Remove stale ``.staging_*`` directories under ``root_dir``."""
+        removed: list[Path] = []
+        if not self._root_dir.exists():
+            return removed
+        for entry in self._root_dir.iterdir():
+            if entry.name.startswith(".staging_"):
+                if entry.is_dir():
+                    shutil.rmtree(entry, ignore_errors=True)
+                else:
+                    entry.unlink(missing_ok=True)
+                removed.append(entry)
+        return removed
+
+    def _cleanup_orphaned_shards(self) -> None:
+        if not self.frames_dir.exists():
+            return
+        for path in self.frames_dir.iterdir():
+            if _NPZ_SHARD_RE.match(path.name) or _BIN_SHARD_RE.match(path.name):
+                path.unlink(missing_ok=True)
+        try:
+            self.frames_dir.rmdir()
+        except OSError:
+            pass
+
     def create_backup(self, *, label: str = "backup") -> Path | None:
         """Create a timestamped backup copy of existing replay data before migration/overwrite."""
         if not self._existing_artifacts_on_disk():
@@ -644,8 +717,11 @@ class EpisodeReplayStore:
         self,
         shard_name: str,
         chunk: list[tuple[str, np.ndarray]],
+        *,
+        frames_dir: Path | None = None,
     ) -> dict[str, dict[str, Any]]:
-        shard_path = self.frames_dir / shard_name
+        target_dir = frames_dir if frames_dir is not None else self.frames_dir
+        shard_path = target_dir / shard_name
         entries: dict[str, dict[str, Any]] = {}
         codec = self._storage_format
 
@@ -673,10 +749,11 @@ class EpisodeReplayStore:
         _atomic_write_via_temp(shard_path, _write)
         return entries
 
-    def _merge_disk_state_for_append(self) -> None:
+    def _merge_disk_state_for_append(self, *, backup: bool = True) -> None:
         """Load existing persisted state from disk and merge new pending records safely."""
         existing = EpisodeReplayStore.load(
             self._root_dir,
+            schema_path=self._schema_path,
             shard_size=self._shard_size,
             max_cached_frames=self._max_cached_frames,
             max_open_shards=self._max_open_shards,
@@ -691,14 +768,19 @@ class EpisodeReplayStore:
                     f"duplicate transition key {sample}"
                 )
 
+            legacy_frames: dict[str, np.ndarray] = {}
             if existing._legacy_frames_mode:
-                existing.create_backup(label="legacy_migration")
-                existing._migrate_legacy_frames_to_pending()
+                if backup:
+                    existing.create_backup(label="legacy_migration")
+                legacy_frames = existing._collect_legacy_frames()
 
             merged_meta = list(existing._meta_records) + list(self._meta_records)
             merged_seen = set(existing._seen_keys) | set(self._seen_keys)
             merged_index = dict(existing._frame_index)
             merged_pending = dict(existing._pending_frames)
+            for fid, arr in legacy_frames.items():
+                if fid not in merged_index and fid not in merged_pending:
+                    merged_pending[fid] = arr
             for fid, arr in self._pending_frames.items():
                 if fid not in merged_index and fid not in merged_pending:
                     merged_pending[fid] = arr
@@ -722,14 +804,139 @@ class EpisodeReplayStore:
         finally:
             existing.close()
 
-    def _migrate_legacy_frames_to_pending(self) -> None:
+    def _write_transitions_file(
+        self, target_path: Path, metas: list[dict[str, Any]]
+    ) -> None:
+        def _write(handle: BinaryIO) -> None:
+            for meta in metas:
+                validate_transition_metadata(meta, validator=self._validator)
+                handle.write((json.dumps(meta, sort_keys=True) + "\n").encode("utf-8"))
+
+        _atomic_write_via_temp(target_path, _write)
+
+    def _collect_legacy_frames(self) -> dict[str, np.ndarray]:
+        legacy_frames: dict[str, np.ndarray] = {}
         if self._legacy_frames_mode and self.frames_path.exists():
             with np.load(self.frames_path, allow_pickle=False) as archive:
                 for key in archive.files:
                     if key not in self._frame_index and key not in self._pending_frames:
-                        self._pending_frames[key] = _freeze_array(archive[key])
+                        legacy_frames[key] = _freeze_array(archive[key])
+        return legacy_frames
+
+    def _save_overwrite(self, *, backup: bool) -> tuple[Path, Path]:
+        needed_fids: list[str] = []
+        seen_fids: set[str] = set()
+        for meta in self._meta_records:
+            for fid in (str(meta["obs_frame_id"]), str(meta["next_obs_frame_id"])):
+                if fid not in seen_fids:
+                    seen_fids.add(fid)
+                    needed_fids.append(fid)
+
+        frames_to_stage: dict[str, np.ndarray] = {}
+        for fid in needed_fids:
+            if fid in self._pending_frames:
+                frames_to_stage[fid] = self._pending_frames[fid]
+            else:
+                frames_to_stage[fid] = self.get_frame(fid)
+
+        self._root_dir.mkdir(parents=True, exist_ok=True)
+        staging_dir = self._root_dir / f".staging_{uuid.uuid4().hex}"
+        staged_frames_dir = staging_dir / "frames"
+        staged_transitions_path = staging_dir / "transitions.jsonl"
+        staged_frame_index: dict[str, Any] = {}
+
+        archive_dir: Path | None = None
+        moved_to_archive: list[tuple[Path, Path]] = []
+        swapped_frames = False
+        swapped_transitions = False
+
+        try:
+            staged_frames_dir.mkdir(parents=True, exist_ok=False)
+            if frames_to_stage:
+                pending_items = list(frames_to_stage.items())
+                next_idx = 0
+                for offset in range(0, len(pending_items), self._shard_size):
+                    chunk = pending_items[offset : offset + self._shard_size]
+                    shard_name = f"shard_{next_idx:05d}.bin"
+                    entries = self._write_binary_shard(
+                        shard_name, chunk, frames_dir=staged_frames_dir
+                    )
+                    staged_frame_index.update(entries)
+                    next_idx += 1
+
+            _atomic_write_text(
+                staged_frames_dir / "index.json",
+                json.dumps(staged_frame_index, indent=2, sort_keys=True),
+            )
+
+            self._write_transitions_file(staged_transitions_path, self._meta_records)
+
+            # Staging succeeded and is fsynced; swap atomically with rollback protection.
+            self.close()
+            live_candidates = (
+                self.transitions_path,
+                self.frames_path,
+                self.frames_dir,
+            )
+            if any(path.exists() for path in live_candidates):
+                if backup:
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+                    archive_dir = self.backups_dir / f"overwrite_{stamp}_{uuid.uuid4().hex[:8]}"
+                else:
+                    archive_dir = self._root_dir / f".rollback_{uuid.uuid4().hex}"
+                archive_dir.mkdir(parents=True, exist_ok=True)
+                for live_path in live_candidates:
+                    if live_path.exists():
+                        archived_path = archive_dir / live_path.name
+                        os.replace(live_path, archived_path)
+                        moved_to_archive.append((live_path, archived_path))
+
+            os.replace(staged_frames_dir, self.frames_dir)
+            swapped_frames = True
+            os.replace(staged_transitions_path, self.transitions_path)
+            swapped_transitions = True
+
+            self._frame_index = staged_frame_index
+            self._pending_frames.clear()
+            self._persisted_record_count = len(self._meta_records)
             self._legacy_frames_mode = False
             self._legacy_frame_keys.clear()
+            self._saved_by_instance = True
+
+            if not backup and archive_dir is not None:
+                shutil.rmtree(archive_dir, ignore_errors=True)
+        except Exception:
+            if swapped_transitions and self.transitions_path.exists():
+                try:
+                    os.rename(self.transitions_path, staged_transitions_path)
+                except OSError:
+                    pass
+            if swapped_frames and self.frames_dir.exists():
+                try:
+                    os.rename(self.frames_dir, staged_frames_dir)
+                except OSError:
+                    pass
+            for live_path, archived_path in reversed(moved_to_archive):
+                if archived_path.exists() and not live_path.exists():
+                    try:
+                        os.rename(archived_path, live_path)
+                    except OSError:
+                        pass
+            if archive_dir is not None and archive_dir.exists():
+                try:
+                    archive_dir.rmdir()
+                except OSError:
+                    pass
+                if archive_dir.parent == self.backups_dir:
+                    try:
+                        self.backups_dir.rmdir()
+                    except OSError:
+                        pass
+            raise
+        finally:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+
+        return self.transitions_path, self.frames_index_path
 
     def save(
         self,
@@ -746,7 +953,8 @@ class EpisodeReplayStore:
             and this instance did not originate from ``load()`` / a prior ``save()``:
             - ``"error"`` (default): raise ``FileExistsError`` instead of silently overwriting.
             - ``"append"``: safely load/validate existing keys and append only new data.
-            - ``"overwrite"``: optionally back up existing data, clear stale shards, and rewrite.
+            - ``"overwrite"``: stage full replacement under ``.staging_*`` first, then
+              atomically swap with optional timestamped backup under ``backups/``.
         backup:
             When ``True`` (default), create a timestamped backup under ``backups/`` before
             ``overwrite`` or legacy ``frames.npz`` migration.
@@ -758,110 +966,123 @@ class EpisodeReplayStore:
         if not isinstance(backup, bool):
             raise TypeError(f"backup must be a bool, got {type(backup).__name__}")
 
-        disk_exists = self._existing_artifacts_on_disk()
+        self.cleanup_staging()
+
+        if mode == "overwrite":
+            return self._save_overwrite(backup=backup)
+
+        disk_committed = self._has_committed_store_on_disk()
         is_owner_of_disk = self._loaded_from_disk or self._saved_by_instance
 
-        if disk_exists and not is_owner_of_disk:
+        if disk_committed and not is_owner_of_disk:
             if mode == "error":
                 raise FileExistsError(
                     f"Replay store already exists at {self._root_dir}. "
                     "Use EpisodeReplayStore.load(...) first, or pass mode='append' or mode='overwrite'."
                 )
             if mode == "append":
-                self._merge_disk_state_for_append()
-            elif mode == "overwrite":
-                self.close()
-                if backup:
-                    self.create_backup(label="overwrite")
-                if self.transitions_path.exists():
-                    self.transitions_path.unlink()
-                if self.frames_path.exists():
-                    self.frames_path.unlink()
-                if self.frames_dir.exists():
-                    shutil.rmtree(self.frames_dir)
-                self._persisted_record_count = 0
-                self._frame_index.clear()
-                self._legacy_frames_mode = False
-                self._legacy_frame_keys.clear()
-        elif disk_exists and is_owner_of_disk and mode == "overwrite":
-            self.close()
-            if backup:
-                self.create_backup(label="overwrite")
-            # Re-stage any already-indexed frames into _pending_frames before wiping shards.
-            needed_fids = {
-                meta["obs_frame_id"] for meta in self._meta_records
-            } | {
-                meta["next_obs_frame_id"] for meta in self._meta_records
-            }
-            for fid in needed_fids:
-                if fid not in self._pending_frames:
-                    # Wait: fetch from current shards before deleting frames_dir.
-                    self._pending_frames[fid] = self.get_frame(fid)
-            self.close()
-            if self.transitions_path.exists():
-                self.transitions_path.unlink()
-            if self.frames_path.exists():
-                self.frames_path.unlink()
-            if self.frames_dir.exists():
-                shutil.rmtree(self.frames_dir)
-            self._persisted_record_count = 0
-            self._frame_index.clear()
-            self._legacy_frames_mode = False
-            self._legacy_frame_keys.clear()
+                self._merge_disk_state_for_append(backup=backup)
+        elif not disk_committed and not is_owner_of_disk:
+            # Recover cleanly from an incomplete prior initial write that left only orphaned shards.
+            self._cleanup_orphaned_shards()
 
-        self._root_dir.mkdir(parents=True, exist_ok=True)
-        self.frames_dir.mkdir(parents=True, exist_ok=True)
+        legacy_frames = self._collect_legacy_frames()
+        if self._legacy_frames_mode and backup:
+            self.create_backup(label="legacy_migration")
 
-        if self._legacy_frames_mode:
-            if backup:
-                self.create_backup(label="legacy_migration")
-            self._migrate_legacy_frames_to_pending()
+        frames_to_write: dict[str, np.ndarray] = dict(self._pending_frames)
+        for fid, arr in legacy_frames.items():
+            if fid not in frames_to_write:
+                frames_to_write[fid] = arr
 
-        shards_written = False
-        if self._pending_frames:
-            pending_items = list(self._pending_frames.items())
-            next_idx = self._next_shard_index()
-            for offset in range(0, len(pending_items), self._shard_size):
-                chunk = pending_items[offset : offset + self._shard_size]
-                shard_name = f"shard_{next_idx:05d}.bin"
-                entries = self._write_binary_shard(shard_name, chunk)
-                self._frame_index.update(entries)
-                next_idx += 1
-            self._pending_frames.clear()
-            shards_written = True
+        frames_dir_existed = self.frames_dir.exists()
+        prev_index_bytes: bytes | None = (
+            self.frames_index_path.read_bytes()
+            if self.frames_index_path.exists()
+            else None
+        )
+        index_written = False
+        created_shard_paths: list[Path] = []
+        new_frame_entries: dict[str, dict[str, Any]] = {}
+        merged_frame_index = dict(self._frame_index)
 
-        if shards_written or not self.frames_index_path.exists():
-            _atomic_write_text(
-                self.frames_index_path,
-                json.dumps(self._frame_index, indent=2, sort_keys=True),
-            )
+        try:
+            self._root_dir.mkdir(parents=True, exist_ok=True)
+            self.frames_dir.mkdir(parents=True, exist_ok=True)
 
-        if (
-            self._persisted_record_count == 0
-            or not self.transitions_path.exists()
-            or mode == "overwrite"
-        ):
-            def _write_all_transitions(handle: BinaryIO) -> None:
-                for meta in self._meta_records:
-                    validate_transition_metadata(meta, validator=self._validator)
-                    handle.write((json.dumps(meta, sort_keys=True) + "\n").encode("utf-8"))
+            if frames_to_write:
+                pending_items = list(frames_to_write.items())
+                next_idx = self._next_shard_index()
+                for offset in range(0, len(pending_items), self._shard_size):
+                    chunk = pending_items[offset : offset + self._shard_size]
+                    shard_name = f"shard_{next_idx:05d}.bin"
+                    shard_path = self.frames_dir / shard_name
+                    entries = self._write_binary_shard(shard_name, chunk)
+                    created_shard_paths.append(shard_path)
+                    new_frame_entries.update(entries)
+                    next_idx += 1
+                merged_frame_index.update(new_frame_entries)
 
-            _atomic_write_via_temp(self.transitions_path, _write_all_transitions)
-            self._persisted_record_count = len(self._meta_records)
-        elif len(self._meta_records) > self._persisted_record_count:
-            new_metas = self._meta_records[self._persisted_record_count :]
-            for meta in new_metas:
-                validate_transition_metadata(meta, validator=self._validator)
+            if new_frame_entries or not self.frames_index_path.exists():
+                _atomic_write_text(
+                    self.frames_index_path,
+                    json.dumps(merged_frame_index, indent=2, sort_keys=True),
+                )
+                index_written = True
 
-            def _write_merged_transitions(handle: BinaryIO) -> None:
-                with self.transitions_path.open("rb") as existing_handle:
-                    shutil.copyfileobj(existing_handle, handle)
+            if self._persisted_record_count == 0 or not self.transitions_path.exists():
+                self._write_transitions_file(self.transitions_path, self._meta_records)
+            elif len(self._meta_records) > self._persisted_record_count:
+                new_metas = self._meta_records[self._persisted_record_count :]
                 for meta in new_metas:
-                    handle.write((json.dumps(meta, sort_keys=True) + "\n").encode("utf-8"))
+                    validate_transition_metadata(meta, validator=self._validator)
 
-            _atomic_write_via_temp(self.transitions_path, _write_merged_transitions)
-            self._persisted_record_count = len(self._meta_records)
+                def _write_merged_transitions(handle: BinaryIO) -> None:
+                    with self.transitions_path.open("rb") as existing_handle:
+                        shutil.copyfileobj(existing_handle, handle)
+                    for meta in new_metas:
+                        handle.write(
+                            (json.dumps(meta, sort_keys=True) + "\n").encode("utf-8")
+                        )
 
+                _atomic_write_via_temp(self.transitions_path, _write_merged_transitions)
+        except Exception:
+            if index_written:
+                if prev_index_bytes is not None:
+                    fd, tmp_name = tempfile.mkstemp(
+                        prefix=".index.json.",
+                        suffix=".rollback",
+                        dir=str(self.frames_dir),
+                    )
+                    tmp_path = Path(tmp_name)
+                    try:
+                        with os.fdopen(fd, "wb") as handle:
+                            handle.write(prev_index_bytes)
+                            handle.flush()
+                            os.fsync(handle.fileno())
+                        os.rename(tmp_path, self.frames_index_path)
+                    except OSError:
+                        tmp_path.unlink(missing_ok=True)
+                else:
+                    self.frames_index_path.unlink(missing_ok=True)
+
+            for shard_path in created_shard_paths:
+                shard_path.unlink(missing_ok=True)
+
+            if not frames_dir_existed and self.frames_dir.exists():
+                try:
+                    self.frames_dir.rmdir()
+                except OSError:
+                    pass
+            raise
+
+        self._frame_index = merged_frame_index
+        self._pending_frames.clear()
+        self._persisted_record_count = len(self._meta_records)
+        if self.frames_path.exists():
+            self.frames_path.unlink(missing_ok=True)
+        self._legacy_frames_mode = False
+        self._legacy_frame_keys.clear()
         self._saved_by_instance = True
         return self.transitions_path, self.frames_index_path
 
@@ -946,6 +1167,7 @@ class EpisodeReplayStore:
         store._persisted_record_count = len(store._meta_records)
         store._loaded_from_disk = True
         store._invalidate_window_cache()
+        store.cleanup_staging()
         return store
 
     def get_episode(
@@ -976,29 +1198,107 @@ class EpisodeReplayStore:
             return []
         return [self.get_transition(i) for i in self._episodes[matching_streams[0]]]
 
-    def _filtered_chains(
+    def train_val_episode_split(
+        self,
+        *,
+        val_fraction: float = 0.2,
+        seed: int = 0,
+        env_id: str | None = None,
+        run_id: str | None = None,
+    ) -> tuple[tuple[int, ...], tuple[int, ...]]:
+        """Deterministically split episode IDs into disjoint train and validation tuples."""
+        if isinstance(val_fraction, (bool, np.bool_)) or not isinstance(
+            val_fraction, (int, float, np.integer, np.floating)
+        ):
+            raise TypeError(
+                f"val_fraction must be a float, got {type(val_fraction).__name__}"
+            )
+        vf = float(val_fraction)
+        if not math.isfinite(vf) or vf < 0.0 or vf > 1.0:
+            raise ValueError(f"val_fraction must be in [0.0, 1.0], got {val_fraction!r}")
+        resolved_seed = _validate_positive_int(seed, "seed", minimum=0)
+
+        self._ensure_episode_links_clean()
+        ep_ids = sorted(
+            {
+                ep_id
+                for (ep_env_id, ep_run_id, ep_id) in self._episode_chains
+                if (env_id is None or ep_env_id == env_id)
+                and (run_id is None or ep_run_id == run_id)
+            }
+        )
+        n = len(ep_ids)
+        if n == 0:
+            return (), ()
+        if vf == 0.0:
+            return tuple(ep_ids), ()
+        if vf == 1.0:
+            return (), tuple(ep_ids)
+        n_val = 0 if n == 1 else min(n - 1, max(1, int(round(n * vf))))
+
+        rng = np.random.default_rng(resolved_seed)
+        perm = rng.permutation(n)
+        shuffled = [ep_ids[int(i)] for i in perm]
+        val_eps = tuple(sorted(shuffled[:n_val]))
+        train_eps = tuple(sorted(shuffled[n_val:]))
+        return train_eps, val_eps
+
+    def _filtered_episode_chains(
         self,
         *,
         env_id: str | None = None,
         run_id: str | None = None,
         obs_shape: tuple[int, int, int] | None = None,
-    ) -> list[list[int]]:
+        episode_ids: Iterable[int] | None = None,
+        exclude_episode_ids: Iterable[int] | None = None,
+    ) -> list[tuple[tuple[str, str, int], list[list[int]]]]:
+        include_set = _normalize_episode_ids(episode_ids, "episode_ids")
+        exclude_set = _normalize_episode_ids(exclude_episode_ids, "exclude_episode_ids")
         self._ensure_episode_links_clean()
-        chains: list[list[int]] = []
-        for (ep_env_id, ep_run_id, _), ep_chains in self._episode_chains.items():
+        grouped: list[tuple[tuple[str, str, int], list[list[int]]]] = []
+        for stream_key in sorted(self._episode_chains.keys()):
+            ep_env_id, ep_run_id, ep_id = stream_key
             if env_id is not None and ep_env_id != env_id:
                 continue
             if run_id is not None and ep_run_id != run_id:
                 continue
-            for chain in ep_chains:
+            if include_set is not None and ep_id not in include_set:
+                continue
+            if exclude_set is not None and ep_id in exclude_set:
+                continue
+            matching_chains: list[list[int]] = []
+            for chain in self._episode_chains[stream_key]:
                 if obs_shape is not None:
                     first_shape = tuple(
                         int(d) for d in self._meta_records[chain[0]]["obs_shape"]
                     )
                     if first_shape != obs_shape:
                         continue
-                chains.append(chain)
-        return chains
+                matching_chains.append(chain)
+            if matching_chains:
+                grouped.append((stream_key, matching_chains))
+        return grouped
+
+    def _filtered_chains(
+        self,
+        *,
+        env_id: str | None = None,
+        run_id: str | None = None,
+        obs_shape: tuple[int, int, int] | None = None,
+        episode_ids: Iterable[int] | None = None,
+        exclude_episode_ids: Iterable[int] | None = None,
+    ) -> list[list[int]]:
+        return [
+            chain
+            for _, ep_chains in self._filtered_episode_chains(
+                env_id=env_id,
+                run_id=run_id,
+                obs_shape=obs_shape,
+                episode_ids=episode_ids,
+                exclude_episode_ids=exclude_episode_ids,
+            )
+            for chain in ep_chains
+        ]
 
     def _assert_uniform_resolution(
         self,
@@ -1023,14 +1323,29 @@ class EpisodeReplayStore:
         env_id: str | None = None,
         run_id: str | None = None,
         obs_shape: tuple[int, int, int] | None = None,
+        episode_ids: Iterable[int] | None = None,
+        exclude_episode_ids: Iterable[int] | None = None,
     ) -> tuple[int, ...]:
         w = _validate_positive_int(window_size, "window_size", minimum=1)
-        cache_key = (w, env_id, run_id, obs_shape)
+        include_set = _normalize_episode_ids(episode_ids, "episode_ids")
+        exclude_set = _normalize_episode_ids(exclude_episode_ids, "exclude_episode_ids")
+        cache_key: _WindowCacheKey = (
+            w,
+            env_id,
+            run_id,
+            obs_shape,
+            include_set,
+            exclude_set,
+        )
         if cache_key in self._window_cache:
             return self._window_cache[cache_key]
 
         chains = self._filtered_chains(
-            env_id=env_id, run_id=run_id, obs_shape=obs_shape
+            env_id=env_id,
+            run_id=run_id,
+            obs_shape=obs_shape,
+            episode_ids=include_set,
+            exclude_episode_ids=exclude_set,
         )
         starts: list[int] = []
         for chain in chains:
@@ -1049,11 +1364,18 @@ class EpisodeReplayStore:
         env_id: str | None = None,
         run_id: str | None = None,
         obs_shape: tuple[int, int, int] | None = None,
+        episode_ids: Iterable[int] | None = None,
+        exclude_episode_ids: Iterable[int] | None = None,
     ) -> list[int]:
         """Return start indices for fixed-length windows independent of insertion order."""
         return list(
             self._compute_valid_window_starts(
-                window_size, env_id=env_id, run_id=run_id, obs_shape=obs_shape
+                window_size,
+                env_id=env_id,
+                run_id=run_id,
+                obs_shape=obs_shape,
+                episode_ids=episode_ids,
+                exclude_episode_ids=exclude_episode_ids,
             )
         )
 
@@ -1073,7 +1395,7 @@ class EpisodeReplayStore:
         """Return a contiguous transition window without crossing episode boundaries."""
         w = _validate_positive_int(window_size, "window_size", minimum=1)
         self._compute_valid_window_starts(w)
-        if start not in self._window_set_cache[(w, None, None, None)]:
+        if start not in self._window_set_cache[(w, None, None, None, None, None)]:
             raise ValueError(
                 f"Window starting at {start} of length {w} is invalid or crosses an episode boundary"
             )
@@ -1089,12 +1411,19 @@ class EpisodeReplayStore:
         env_id: str | None = None,
         run_id: str | None = None,
         obs_shape: tuple[int, int, int] | None = None,
+        episode_ids: Iterable[int] | None = None,
+        exclude_episode_ids: Iterable[int] | None = None,
     ) -> list[list[TransitionRecord]]:
         """Sample fixed-length windows guaranteed to lie within single episodes."""
         w = _validate_positive_int(window_size, "window_size", minimum=1)
         b = _validate_positive_int(batch_size, "batch_size", minimum=1)
         valid_starts = self._compute_valid_window_starts(
-            w, env_id=env_id, run_id=run_id, obs_shape=obs_shape
+            w,
+            env_id=env_id,
+            run_id=run_id,
+            obs_shape=obs_shape,
+            episode_ids=episode_ids,
+            exclude_episode_ids=exclude_episode_ids,
         )
         if not valid_starts:
             raise ValueError(
@@ -1180,34 +1509,51 @@ class EpisodeReplayStore:
         env_id: str | None = None,
         run_id: str | None = None,
         obs_shape: tuple[int, int, int] | None = None,
+        episode_ids: Iterable[int] | None = None,
+        exclude_episode_ids: Iterable[int] | None = None,
         sampling_mode: SamplingMode = "full_or_episode_start",
     ) -> MaskedWindowBatch:
         """Sample a batch of right-padded single-episode windows with explicit ``valid_mask``.
 
-        Sampling modes:
+        Sampling modes (all invariant to episode insertion order and never crossing
+        episode boundaries, terminal/truncated transitions, or missing-``step_id`` gaps):
         - ``"full_or_episode_start"`` (default): avoids tail-fragment oversampling by using
-          all full-length starts ``[0 .. L-W]`` for episodes with ``L >= W``, and ``[0]`` for
-          short episodes with ``L < W``.
-        - ``"episode_uniform"``: selects an episode uniformly first, then picks a start from
-          ``[0 .. max(0, L-W)]`` so short and long episodes receive equal episode weight.
+          all full-length starts ``[0 .. L-W]`` for contiguous chains with ``L >= W``, and
+          ``[0]`` for short chains with ``L < W``. For ``L >= W``, terminal/truncated steps
+          appear at ``t = W - 1`` (not ``t = 0``), so training losses should aggregate over
+          all ``valid_mask`` positions.
+        - ``"episode_uniform"``: groups contiguous chains by logical episode
+          ``(env_id, run_id, episode_id)`` first and samples an episode uniformly (so
+          gapped episodes do not gain extra weight), then picks a start uniformly from that
+          episode's ``[0 .. max(0, L-W)]`` chain starts.
+        - ``"episode_uniform_all_starts"``: samples a logical episode uniformly first, then
+          samples any transition start ``0 .. L-1`` within that episode uniformly so
+          terminal/truncated steps also appear at ``t = 0`` (with ``valid_mask`` masking
+          right-padded positions).
         - ``"uniform_transition"``: samples uniformly across all filtered transition indices
-          (including trailing sub-window tails of lengths ``1 .. W-1``).
+          (including trailing sub-window tails of lengths ``1 .. W-1`` and terminal steps).
         """
         w = _validate_positive_int(window_size, "window_size", minimum=1)
         b = _validate_positive_int(batch_size, "batch_size", minimum=1)
         if sampling_mode not in (
             "full_or_episode_start",
             "episode_uniform",
+            "episode_uniform_all_starts",
             "uniform_transition",
         ):
             raise ValueError(f"Unsupported sampling_mode: {sampling_mode!r}")
 
-        chains = self._filtered_chains(
-            env_id=env_id, run_id=run_id, obs_shape=obs_shape
+        grouped = self._filtered_episode_chains(
+            env_id=env_id,
+            run_id=run_id,
+            obs_shape=obs_shape,
+            episode_ids=episode_ids,
+            exclude_episode_ids=exclude_episode_ids,
         )
-        if not chains:
+        if not grouped:
             raise ValueError("No transitions available for sample_masked_windows")
 
+        chains = [chain for _, ep_chains in grouped for chain in ep_chains]
         all_indices = [idx for chain in chains for idx in chain]
         self._assert_uniform_resolution(all_indices, context="sample_masked_windows")
 
@@ -1221,15 +1567,30 @@ class EpisodeReplayStore:
                 else:
                     starts.append(chain[0])
             chosen_indices = [int(x) for x in rng.choice(starts, size=b, replace=True)]
-        else:  # episode_uniform
-            chain_starts = [
-                chain[: len(chain) - w + 1] if len(chain) >= w else [chain[0]]
-                for chain in chains
-            ]
-            chosen_chains = rng.integers(0, len(chain_starts), size=b)
+        elif sampling_mode == "episode_uniform":
+            ep_starts_list: list[list[int]] = []
+            for _, ep_chains in grouped:
+                ep_starts: list[int] = []
+                for chain in ep_chains:
+                    if len(chain) >= w:
+                        ep_starts.extend(chain[: len(chain) - w + 1])
+                    else:
+                        ep_starts.append(chain[0])
+                ep_starts_list.append(ep_starts)
+            chosen_eps = rng.integers(0, len(ep_starts_list), size=b)
             chosen_indices = [
-                int(chain_starts[int(c_idx)][int(rng.integers(0, len(chain_starts[int(c_idx)])))])
-                for c_idx in chosen_chains
+                int(ep_starts_list[int(e_idx)][int(rng.integers(0, len(ep_starts_list[int(e_idx)])))])
+                for e_idx in chosen_eps
+            ]
+        else:  # episode_uniform_all_starts
+            ep_all_starts = [
+                [idx for chain in ep_chains for idx in chain]
+                for _, ep_chains in grouped
+            ]
+            chosen_eps = rng.integers(0, len(ep_all_starts), size=b)
+            chosen_indices = [
+                int(ep_all_starts[int(e_idx)][int(rng.integers(0, len(ep_all_starts[int(e_idx)])))])
+                for e_idx in chosen_eps
             ]
 
         windows = [self.get_masked_window(idx, w) for idx in chosen_indices]

@@ -196,11 +196,17 @@ def test_transition_record_strict_validation_and_action_native_variants() -> Non
         {"action_native": np.array([True, False], dtype=np.bool_)},
         {"action_native": [float("nan")]},
         {"action_native": [float("inf")]},
+        {"action_native": (True, False)},
+        {"action_native": (1.5, 2.0)},
+        {"action_native": (float("nan"),)},
+        {"action_native": ()},
         {"action_native": np.array([np.nan], dtype=np.float64)},
         {"action_native": np.array([-np.inf], dtype=np.float64)},
         {"action_native": []},
         {"action_native": np.array([], dtype=np.int64)},
         {"action_native": np.array([[1, 2]], dtype=np.int64)},
+        {"action_native": np.array(1.5, dtype=np.float64)},
+        {"action_native": np.array(True, dtype=np.bool_)},
         {"terminated": 1},
         {"truncated": 0},
         {"run_id": ""},
@@ -227,7 +233,14 @@ def test_transition_record_strict_validation_and_action_native_variants() -> Non
         with pytest.raises((TypeError, ValueError)):
             TransitionRecord(**kwargs)  # type: ignore[arg-type]
 
-    for native in (1, np.int64(2), [1, 2], np.array([0, 1], dtype=np.int64)):
+    for native in (
+        1,
+        np.int64(2),
+        np.array(3, dtype=np.int32),
+        [1, 2],
+        (4, np.int64(5)),
+        np.array([0, 1], dtype=np.int64),
+    ):
         rec = TransitionRecord(
             schema_version=SCHEMA_VERSION,
             preprocessing_version=PREPROCESSING_VERSION,
@@ -258,6 +271,60 @@ def test_transition_record_strict_validation_and_action_native_variants() -> Non
         candidate["action_native"] = bad_native
         with pytest.raises(Exception):
             validate_transition_metadata(candidate, schema=schema)
+
+
+def test_transition_record_action_native_is_immutable_against_caller_mutation() -> None:
+    schema = load_transition_schema()
+    frame = np.zeros((8, 8, 3), dtype=np.uint8)
+
+    def _make_rec(native: object) -> TransitionRecord:
+        return TransitionRecord(
+            schema_version=SCHEMA_VERSION,
+            preprocessing_version=PREPROCESSING_VERSION,
+            env_id="test-v0",
+            episode_id=0,
+            step_id=0,
+            seed=42,
+            obs_rgb=frame,
+            next_obs_rgb=frame,
+            obs_frame_id="f0",
+            next_obs_frame_id="f0",
+            action_native=native,  # type: ignore[arg-type]
+            action_token=1,
+            action_repeat=1,
+            reward=0.0,
+            terminated=False,
+            truncated=False,
+        )
+
+    caller_list: list[object] = [1, 2]
+    rec_list = _make_rec(caller_list)
+    assert isinstance(rec_list.action_native, tuple)
+    assert rec_list.action_native == (1, 2)
+    caller_list[0] = True
+    caller_list.append(99)
+    assert rec_list.action_native == (1, 2)
+    meta_list = rec_list.metadata_dict()
+    assert meta_list["action_native"] == [1, 2]
+    validate_transition_metadata(meta_list, schema=schema)
+
+    caller_arr = np.array([3, 4], dtype=np.int64)
+    rec_arr = _make_rec(caller_arr)
+    assert isinstance(rec_arr.action_native, tuple)
+    assert rec_arr.action_native == (3, 4)
+    caller_arr[0] = 999
+    assert rec_arr.action_native == (3, 4)
+    meta_arr = rec_arr.metadata_dict()
+    assert meta_arr["action_native"] == [3, 4]
+    validate_transition_metadata(meta_arr, schema=schema)
+
+    scalar_arr = np.array(7, dtype=np.int32)
+    rec_scalar = _make_rec(scalar_arr)
+    assert type(rec_scalar.action_native) is int
+    assert rec_scalar.action_native == 7
+    scalar_arr[...] = 88
+    assert rec_scalar.action_native == 7
+    assert rec_scalar.metadata_dict()["action_native"] == 7
 
 
 def test_config_strict_type_validation_rejects_coercion(tmp_path: Path) -> None:

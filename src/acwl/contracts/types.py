@@ -51,7 +51,7 @@ def _validate_and_serialize_action_native(action_native: Any) -> int | list[int]
     """Validate and convert action_native to a JSON-serializable int or non-empty int list.
 
     Explicitly rejects booleans (``bool``, ``np.bool_``), floating/fractional values
-    (``float``, ``np.floating``, float/fractional ndarrays), NaN, Inf, and empty arrays.
+    (``float``, ``np.floating``, float/fractional ndarrays), NaN, Inf, and empty sequences/arrays.
     """
     if isinstance(action_native, (bool, np.bool_)):
         raise TypeError("action_native must be an integer or integer array, got bool")
@@ -89,9 +89,11 @@ def _validate_and_serialize_action_native(action_native: Any) -> int | list[int]
             raise ValueError("action_native ndarray must not be empty")
         return [int(x) for x in action_native.tolist()]
 
-    if isinstance(action_native, list):
+    if isinstance(action_native, (list, tuple)):
         if not action_native:
-            raise ValueError("action_native list must not be empty")
+            raise ValueError(
+                f"action_native {type(action_native).__name__} must not be empty"
+            )
         out: list[int] = []
         for idx, item in enumerate(action_native):
             if isinstance(item, (bool, np.bool_)):
@@ -112,7 +114,8 @@ def _validate_and_serialize_action_native(action_native: Any) -> int | list[int]
         return out
 
     raise TypeError(
-        f"action_native must be int, np.integer, 1D integer list, or integer np.ndarray, got {type(action_native).__name__}"
+        "action_native must be int, np.integer, 1D integer list/tuple, or integer np.ndarray, "
+        f"got {type(action_native).__name__}"
     )
 
 
@@ -324,7 +327,7 @@ class TransitionRecord:
     next_obs_rgb: np.ndarray
     obs_frame_id: str
     next_obs_frame_id: str
-    action_native: int | np.integer | list[Any] | np.ndarray
+    action_native: int | np.integer | list[Any] | tuple[Any, ...] | np.ndarray
     action_token: int
     action_repeat: int
     reward: float
@@ -355,7 +358,13 @@ class TransitionRecord:
         object.__setattr__(self, "next_obs_rgb", validated_next)
         _validate_non_empty_str(self.obs_frame_id, "obs_frame_id")
         _validate_non_empty_str(self.next_obs_frame_id, "next_obs_frame_id")
-        _validate_and_serialize_action_native(self.action_native)
+        normalized_action = _validate_and_serialize_action_native(self.action_native)
+        immutable_action: int | tuple[int, ...] = (
+            tuple(normalized_action)
+            if isinstance(normalized_action, list)
+            else normalized_action
+        )
+        object.__setattr__(self, "action_native", immutable_action)
         object.__setattr__(
             self,
             "action_token",

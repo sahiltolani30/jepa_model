@@ -191,7 +191,7 @@ def test_window_indexing_uses_frame_id_continuity_and_cache_invalidation(tmp_pat
 
     starts = store.valid_window_starts(2)
     assert starts == []
-    assert (2, None, None, None) in store._window_cache
+    assert (2, None, None, None, None, None) in store._window_cache
 
     # Mutating returned list must not corrupt cached tuple
     starts.append(999)
@@ -214,7 +214,7 @@ def test_window_indexing_uses_frame_id_continuity_and_cache_invalidation(tmp_pat
         terminated=True,
         truncated=False,
     )
-    assert (2, None, None, None) not in store._window_cache
+    assert (2, None, None, None, None, None) not in store._window_cache
     assert store.valid_window_starts(2) == [1]
 
 
@@ -525,6 +525,12 @@ def test_legacy_single_file_frames_npz_read_fallback(tmp_path: Path) -> None:
     assert len(backups) == 1
     assert (backups[0] / "frames.npz").exists()
     assert (backups[0] / "transitions.jsonl").exists()
+    # Minor m2: root legacy frames.npz is unlinked once backed up and migrated
+    assert not (replay_dir / "frames.npz").exists()
+    reloaded = EpisodeReplayStore.load(replay_dir)
+    assert len(reloaded) == 2
+    assert np.array_equal(reloaded.get_transition(1).next_obs_rgb, f2)
+    reloaded.close()
 
 
 def test_masked_windows_for_short_and_variable_length_episodes(tmp_path: Path) -> None:
@@ -970,3 +976,514 @@ def test_masked_window_metadata_mixed_resolutions_and_sampling_modes(tmp_path: P
     assert len(streamed) == 2
     assert all(rec.env_id == "env-6x6" for rec in streamed)
     loaded.close()
+
+
+def _add_linear_episode(
+    store: EpisodeReplayStore,
+    *,
+    env_id: str = "toy-v0",
+    run_id: str = "r0",
+    episode_id: int,
+    steps: list[int],
+    frame_base: int,
+    terminal_last: bool = True,
+    truncated_last: bool = False,
+) -> None:
+    for pos, step_id in enumerate(steps):
+        is_last = pos == len(steps) - 1
+        store.add_transition(
+            env_id=env_id,
+            run_id=run_id,
+            episode_id=episode_id,
+            step_id=step_id,
+            seed=episode_id,
+            obs_rgb=_solid_frame(frame_base + step_id),
+            next_obs_rgb=_solid_frame(frame_base + step_id + 1),
+            action_native=step_id,
+            action_token=step_id,
+            action_repeat=1,
+            reward=1.0 if is_last else 0.0,
+            terminated=terminal_last and is_last,
+            truncated=truncated_last and is_last,
+        )
+
+
+def test_crash_safe_initial_save_and_orphan_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Case 1: OSError during initial shard write rolls back prior shards and preserves _pending_frames
+    d_shard = tmp_path / "init_shard_crash"
+    s1 = EpisodeReplayStore(d_shard, shard_size=1)
+    _add_linear_episode(s1, episode_id=0, steps=[0, 1], frame_base=10)
+    assert len(s1._pending_frames) == 3
+
+    real_replace = os.replace
+
+    def fail_second_shard(src: Any, dst: Any) -> None:
+        if Path(dst).name == "shard_00001.bin":
+            raise OSError("simulated disk error on shard_00001")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_second_shard)
+    with pytest.raises(OSError, match="shard_00001"):
+        s1.save()
+    monkeypatch.undo()
+
+    # Rollback must clean up shard_00000.bin and keep _pending_frames intact
+    assert not (d_shard / "frames" / "shard_00000.bin").exists()
+    assert len(s1._pending_frames) == 3
+    with pytest.raises(FileNotFoundError):
+        EpisodeReplayStore.load(d_shard)
+
+    # Retrying save() succeeds cleanly
+    s1.save()
+    s1.close()
+    reloaded = EpisodeReplayStore.load(d_shard)
+    assert len(reloaded) == 2
+    reloaded.close()
+
+    # Case 2: OSError on index.json during initial save rolls back shards and does not wedge dir
+    d_idx = tmp_path / "init_index_crash"
+    s2 = EpisodeReplayStore(d_idx, shard_size=2)
+    _add_linear_episode(s2, episode_id=0, steps=[0], frame_base=30)
+
+    def fail_index(src: Any, dst: Any) -> None:
+        if Path(dst).name == "index.json":
+            raise OSError("simulated crash on index.json")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_index)
+    with pytest.raises(OSError, match="index.json"):
+        s2.save()
+    monkeypatch.undo()
+
+    assert not (d_idx / "frames" / "shard_00000.bin").exists()
+    assert len(s2._pending_frames) == 2
+    s2.save()
+    s2.close()
+    loaded_idx = EpisodeReplayStore.load(d_idx)
+    assert len(loaded_idx) == 1
+    loaded_idx.close()
+
+    # Case 2b: OSError on transitions.jsonl during initial save rolls back both index.json and shards
+    d_tx = tmp_path / "init_tx_crash"
+    s2b = EpisodeReplayStore(d_tx, shard_size=2)
+    _add_linear_episode(s2b, episode_id=0, steps=[0], frame_base=40)
+
+    def fail_init_tx(src: Any, dst: Any) -> None:
+        if Path(dst).name == "transitions.jsonl":
+            raise OSError("simulated crash on initial transitions.jsonl")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_init_tx)
+    with pytest.raises(OSError, match="initial transitions.jsonl"):
+        s2b.save()
+    monkeypatch.undo()
+
+    assert not (d_tx / "frames" / "index.json").exists()
+    assert not (d_tx / "frames" / "shard_00000.bin").exists()
+    assert len(s2b._pending_frames) == 2
+    s2b.save()
+    s2b.close()
+    loaded_tx = EpisodeReplayStore.load(d_tx)
+    assert len(loaded_tx) == 1
+    loaded_tx.close()
+
+    # Case 3: Prior external incomplete initial attempt leaving orphaned shards & stale .staging_*
+    d_orphan = tmp_path / "orphan_dir"
+    (d_orphan / "frames").mkdir(parents=True)
+    (d_orphan / "frames" / "shard_00000.bin").write_bytes(b"orphaned-bytes")
+    stale_staging = d_orphan / ".staging_stale123"
+    stale_staging.mkdir()
+    (stale_staging / "junk.txt").write_text("stale", encoding="utf-8")
+
+    s3 = EpisodeReplayStore(d_orphan)
+    _add_linear_episode(s3, episode_id=0, steps=[0], frame_base=50)
+    # Must NOT raise FileExistsError / wedge; cleans orphaned shards and .staging_*
+    s3.save()
+    s3.close()
+    assert not stale_staging.exists()
+    loaded_orphan = EpisodeReplayStore.load(d_orphan)
+    assert len(loaded_orphan) == 1
+    assert np.array_equal(loaded_orphan.get_transition(0).obs_rgb, _solid_frame(50))
+    loaded_orphan.close()
+
+
+def test_crash_safe_append_and_overwrite_and_custom_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    replay_dir = tmp_path / "crash_append_overwrite"
+    s0 = EpisodeReplayStore(replay_dir, shard_size=2)
+    _add_linear_episode(s0, episode_id=0, steps=[0], frame_base=10)
+    s0.save()
+    s0.close()
+
+    # Case 1: Append OSError on transitions.jsonl rolls back new shard + restores index.json
+    s_app = EpisodeReplayStore(replay_dir, shard_size=2)
+    _add_linear_episode(s_app, episode_id=1, steps=[0], frame_base=30)
+    real_replace = os.replace
+
+    def fail_transitions(src: Any, dst: Any) -> None:
+        if Path(dst).name == "transitions.jsonl":
+            raise OSError("simulated crash on transitions.jsonl")
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", fail_transitions)
+    with pytest.raises(OSError, match="transitions.jsonl"):
+        s_app.save(mode="append")
+    monkeypatch.undo()
+
+    # Unreferenced shard_00001.bin must be rolled back; restart recovery sees pre-crash state
+    assert not (replay_dir / "frames" / "shard_00001.bin").exists()
+    recovered = EpisodeReplayStore.load(replay_dir)
+    assert len(recovered) == 1
+    assert recovered.get_transition(0).episode_id == 0
+    recovered.close()
+
+    # Retrying save() on s_app persists both episodes cleanly
+    s_app.save(mode="append")
+    s_app.close()
+    after_retry = EpisodeReplayStore.load(replay_dir)
+    assert len(after_retry) == 2
+
+    # Case 2: Overwrite OSError during staged shard write keeps live dataset 100% intact
+    def fail_staged_shard(src: Any, dst: Any) -> None:
+        if "shard_" in Path(dst).name:
+            raise OSError("simulated crash during staged shard write")
+        real_replace(src, dst)
+
+    s_ow_fail1 = EpisodeReplayStore(replay_dir)
+    _add_linear_episode(s_ow_fail1, run_id="r_new", episode_id=0, steps=[0], frame_base=70)
+    monkeypatch.setattr(os, "replace", fail_staged_shard)
+    with pytest.raises(OSError, match="staged shard write"):
+        s_ow_fail1.save(mode="overwrite", backup=True)
+    monkeypatch.undo()
+    s_ow_fail1.close()
+
+    assert not list(replay_dir.glob(".staging_*"))
+    assert not (replay_dir / "backups").exists()
+    intact1 = EpisodeReplayStore.load(replay_dir)
+    assert len(intact1) == 2
+    intact1.close()
+
+    # Case 3: Overwrite OSError mid-swap (after frames/ moved) restores live dataset cleanly
+    s_ow_fail2 = EpisodeReplayStore(replay_dir)
+    _add_linear_episode(s_ow_fail2, run_id="r_new", episode_id=0, steps=[0], frame_base=80)
+    monkeypatch.setattr(os, "replace", fail_transitions)
+    with pytest.raises(OSError, match="transitions.jsonl"):
+        s_ow_fail2.save(mode="overwrite", backup=True)
+    monkeypatch.undo()
+    s_ow_fail2.close()
+
+    assert not list(replay_dir.glob(".staging_*"))
+    assert not list(replay_dir.glob(".rollback_*"))
+    intact2 = EpisodeReplayStore.load(replay_dir)
+    assert len(intact2) == 2
+    assert np.array_equal(intact2.get_transition(0).obs_rgb, _solid_frame(10))
+
+    # Case 4: Loaded-store save(mode="overwrite", backup=True) and backup=False cleanup
+    _add_linear_episode(intact2, episode_id=2, steps=[0], frame_base=90)
+    intact2.save(mode="overwrite", backup=True)
+    intact2.close()
+    ow_backups = list((replay_dir / "backups").glob("overwrite_*"))
+    assert len(ow_backups) == 1
+    old_bak = EpisodeReplayStore.load(ow_backups[0])
+    assert len(old_bak) == 2
+    old_bak.close()
+
+    reloaded_ow = EpisodeReplayStore.load(replay_dir)
+    assert len(reloaded_ow) == 3
+    reloaded_ow.save(mode="overwrite", backup=False)
+    reloaded_ow.close()
+    assert not list(replay_dir.glob(".rollback_*"))
+    assert not list(replay_dir.glob(".staging_*"))
+
+    # Case 5 (Minor m1): Custom schema_path is stored and forwarded in _merge_disk_state_for_append
+    default_schema = json.loads(
+        (Path(__file__).resolve().parents[1] / "schemas" / "transition.schema.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    default_schema["properties"]["run_id"]["const"] = "only_this_run"
+    custom_schema_path = tmp_path / "custom_schema.json"
+    custom_schema_path.write_text(json.dumps(default_schema), encoding="utf-8")
+
+    schema_dir = tmp_path / "custom_schema_store"
+    s_custom1 = EpisodeReplayStore(schema_dir, schema_path=custom_schema_path)
+    _add_linear_episode(s_custom1, run_id="only_this_run", episode_id=0, steps=[0], frame_base=5)
+    s_custom1.save()
+    s_custom1.close()
+
+    # Corrupt persisted record to violate custom schema while still matching default schema
+    bad_meta = json.loads((schema_dir / "transitions.jsonl").read_text(encoding="utf-8"))
+    bad_meta["run_id"] = "other_run"
+    (schema_dir / "transitions.jsonl").write_text(json.dumps(bad_meta) + "\n", encoding="utf-8")
+
+    s_custom2 = EpisodeReplayStore(schema_dir, schema_path=custom_schema_path)
+    _add_linear_episode(s_custom2, run_id="only_this_run", episode_id=1, steps=[0], frame_base=15)
+    # Without forwarding schema_path, load() inside _merge_disk_state_for_append would accept 'other_run'!
+    with pytest.raises(Exception, match="only_this_run"):
+        s_custom2.save(mode="append")
+    s_custom2.close()
+    after_retry.close()
+
+    # Case 6: Appending to a legacy frames.npz store migrates, backs up, and unlinks frames.npz
+    legacy_dir = tmp_path / "legacy_append_dir"
+    legacy_dir.mkdir(parents=True)
+    lf0, lf1, lf2 = _solid_frame(1), _solid_frame(2), _solid_frame(3)
+    lfid0, lfid1 = compute_frame_id(lf0), compute_frame_id(lf1)
+    np.savez_compressed(legacy_dir / "frames.npz", **{lfid0: lf0, lfid1: lf1})
+    legacy_meta = {
+        "schema_version": "1.0.0",
+        "preprocessing_version": "raw_rgb_uint8_v1",
+        "env_id": "toy-v0",
+        "run_id": "legacy",
+        "episode_id": 0,
+        "step_id": 0,
+        "seed": 0,
+        "obs_frame_id": lfid0,
+        "next_obs_frame_id": lfid1,
+        "obs_shape": [4, 4, 3],
+        "obs_dtype": "uint8",
+        "channel_order": "RGB",
+        "action_native": 0,
+        "action_token": 0,
+        "action_repeat": 1,
+        "reward": 0.0,
+        "terminated": True,
+        "truncated": False,
+        "goal": None,
+    }
+    (legacy_dir / "transitions.jsonl").write_text(json.dumps(legacy_meta) + "\n", encoding="utf-8")
+
+    s_leg_app = EpisodeReplayStore(legacy_dir)
+    s_leg_app.add_transition(
+        env_id="toy-v0",
+        run_id="legacy",
+        episode_id=1,
+        step_id=0,
+        seed=1,
+        obs_rgb=lf1,
+        next_obs_rgb=lf2,
+        action_native=1,
+        action_token=1,
+        action_repeat=1,
+        reward=1.0,
+        terminated=True,
+        truncated=False,
+    )
+    s_leg_app.save(mode="append", backup=True)
+    s_leg_app.close()
+    assert not (legacy_dir / "frames.npz").exists()
+    assert len(list((legacy_dir / "backups").glob("legacy_migration_*"))) == 1
+    leg_loaded = EpisodeReplayStore.load(legacy_dir)
+    assert len(leg_loaded) == 2
+    leg_loaded.close()
+
+
+def test_episode_split_filtering_and_canonical_insertion_order(tmp_path: Path) -> None:
+    store_ab = EpisodeReplayStore(tmp_path / "order_ab")
+    store_ba = EpisodeReplayStore(tmp_path / "order_ba")
+
+    for ep in [0, 1, 2, 3, 4]:
+        _add_linear_episode(store_ab, episode_id=ep, steps=[0, 1, 2, 3], frame_base=ep * 10)
+    for ep in [4, 2, 0, 3, 1]:
+        _add_linear_episode(store_ba, episode_id=ep, steps=[0, 1, 2, 3], frame_base=ep * 10)
+
+    # Priority 4: Canonical ordering makes seeded sampling invariant to episode insertion order
+    for mode in (
+        "full_or_episode_start",
+        "episode_uniform",
+        "episode_uniform_all_starts",
+        "uniform_transition",
+    ):
+        b_ab = store_ab.sample_masked_windows(
+            window_size=3,
+            batch_size=16,
+            rng=np.random.default_rng(123),
+            sampling_mode=mode,  # type: ignore[arg-type]
+        )
+        b_ba = store_ba.sample_masked_windows(
+            window_size=3,
+            batch_size=16,
+            rng=np.random.default_rng(123),
+            sampling_mode=mode,  # type: ignore[arg-type]
+        )
+        assert np.array_equal(b_ab.episode_ids, b_ba.episode_ids)
+        assert np.array_equal(b_ab.step_ids, b_ba.step_ids)
+        assert np.array_equal(b_ab.obs_rgb, b_ba.obs_rgb)
+        assert np.array_equal(b_ab.action_tokens, b_ba.action_tokens)
+
+    w_ab = store_ab.sample_windows(window_size=3, batch_size=10, rng=np.random.default_rng(99))
+    w_ba = store_ba.sample_windows(window_size=3, batch_size=10, rng=np.random.default_rng(99))
+    assert [(r.episode_id, r.step_id) for win in w_ab for r in win] == [
+        (r.episode_id, r.step_id) for win in w_ba for r in win
+    ]
+
+    # Priority 2: Deterministic train/val episode split + episode_ids / exclude_episode_ids filtering
+    train_ab, val_ab = store_ab.train_val_episode_split(val_fraction=0.2, seed=42)
+    train_ba, val_ba = store_ba.train_val_episode_split(val_fraction=0.2, seed=42)
+    assert train_ab == train_ba
+    assert val_ab == val_ba
+    assert len(val_ab) == 1
+    assert len(train_ab) == 4
+    assert set(train_ab).isdisjoint(set(val_ab))
+    assert set(train_ab) | set(val_ab) == {0, 1, 2, 3, 4}
+
+    train_batch = store_ab.sample_masked_windows(
+        window_size=2,
+        batch_size=24,
+        rng=np.random.default_rng(7),
+        episode_ids=train_ab,
+    )
+    val_batch = store_ab.sample_masked_windows(
+        window_size=2,
+        batch_size=12,
+        rng=np.random.default_rng(7),
+        episode_ids=val_ab,
+    )
+    assert set(train_batch.episode_ids.tolist()).issubset(set(train_ab))
+    assert set(val_batch.episode_ids.tolist()) == set(val_ab)
+
+    # exclude_episode_ids and cache isolation
+    starts_train = store_ab.valid_window_starts(2, episode_ids=train_ab)
+    starts_excl_val = store_ab.valid_window_starts(2, exclude_episode_ids=val_ab)
+    assert starts_train == starts_excl_val
+    assert len(starts_train) == 4 * 3
+    assert len(store_ab.valid_window_starts(2, episode_ids=val_ab)) == 3
+    assert {r.episode_id for r in store_ab.iter_transitions(episode_ids=val_ab)} == set(val_ab)
+    assert {r.episode_id for r in store_ab.iter_transitions(exclude_episode_ids=val_ab)} == set(
+        train_ab
+    )
+
+    # Validation rejects bool / non-int episode_ids and invalid split params
+    with pytest.raises(TypeError):
+        store_ab.valid_window_starts(2, episode_ids=[True])  # type: ignore[list-item]
+    with pytest.raises(TypeError):
+        store_ab.iter_transitions(exclude_episode_ids=[np.bool_(False)])  # type: ignore[list-item]
+    with pytest.raises(TypeError):
+        store_ab.sample_windows(2, 2, np.random.default_rng(0), episode_ids=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store_ab.train_val_episode_split(val_fraction=1.5)
+    with pytest.raises(TypeError):
+        store_ab.train_val_episode_split(seed=True)  # type: ignore[arg-type]
+
+    store_ab.close()
+    store_ba.close()
+
+
+def test_gap_isolation_equal_episode_weight_and_terminal_coverage(tmp_path: Path) -> None:
+    store = EpisodeReplayStore(tmp_path / "gaps_and_terminals")
+
+    # Episode 0: length 6 with two missing-step_id gaps -> 3 contiguous chains: [0,1], [3,4], [6]
+    _add_linear_episode(
+        store,
+        episode_id=0,
+        steps=[0, 1],
+        frame_base=0,
+        terminal_last=False,
+    )
+    _add_linear_episode(
+        store,
+        episode_id=0,
+        steps=[3, 4],
+        frame_base=0,
+        terminal_last=False,
+    )
+    _add_linear_episode(
+        store,
+        episode_id=0,
+        steps=[6],
+        frame_base=0,
+        terminal_last=True,
+    )
+    # Episode 1: short unbroken episode (L=2 < W=3), truncated=True on step 1
+    _add_linear_episode(
+        store,
+        episode_id=1,
+        steps=[0, 1],
+        frame_base=50,
+        terminal_last=False,
+        truncated_last=True,
+    )
+    # Episode 2: long unbroken episode (L=5 >= W=3), terminated=True on step 4
+    _add_linear_episode(
+        store,
+        episode_id=2,
+        steps=[0, 1, 2, 3, 4],
+        frame_base=100,
+        terminal_last=True,
+    )
+
+    # Gap isolation: valid_window_starts(3) only comes from ep2 ([0,1,2], [1,2,3], [2,3,4])
+    assert len(store.valid_window_starts(3)) == 3
+    for start in store.valid_window_starts(3):
+        win = store.get_window(start, 3)
+        assert all(r.episode_id == 2 for r in win)
+        assert [r.step_id for r in win] == [win[0].step_id, win[0].step_id + 1, win[0].step_id + 2]
+
+    # Gap isolation in get_masked_window: starting at ep0 step 0 stops at step 1 (length=2)
+    ep0_idx0 = [
+        i
+        for i, m in enumerate(store.metadata_records)
+        if m["episode_id"] == 0 and m["step_id"] == 0
+    ][0]
+    mw = store.get_masked_window(ep0_idx0, window_size=4)
+    assert mw.length == 2
+    assert np.array_equal(mw.step_ids, np.array([0, 1, -1, -1], dtype=np.int64))
+    assert np.array_equal(mw.valid_mask, np.array([True, True, False, False]))
+
+    # Priority 5: episode_uniform groups chains by logical episode so gapped ep0 gets ~1/3 weight
+    rng = np.random.default_rng(2025)
+    batch_ep_u = store.sample_masked_windows(
+        window_size=3,
+        batch_size=600,
+        rng=rng,
+        sampling_mode="episode_uniform",
+    )
+    ep_counts = {ep: int(np.sum(batch_ep_u.episode_ids == ep)) for ep in (0, 1, 2)}
+    # Equal 1/3 (~200 each) instead of 3:1:3 (which would give ep0 ~257 and ep1 ~86)
+    for ep, count in ep_counts.items():
+        assert 150 <= count <= 250, f"Unexpected episode {ep} count {count}: {ep_counts}"
+
+    # Terminal/truncated transitions at t=0:
+    # In full_or_episode_start / episode_uniform, ep2 (L=5 >= W=3) never places terminal step 4 at t=0
+    batch_full = store.sample_masked_windows(
+        window_size=3,
+        batch_size=200,
+        rng=np.random.default_rng(11),
+        episode_ids=[2],
+        sampling_mode="full_or_episode_start",
+    )
+    assert not np.any(batch_full.terminated[:, 0])
+    assert np.any(batch_full.terminated[:, 2])
+
+    # In episode_uniform_all_starts, terminal/truncated steps DO appear at t=0 with valid_mask=[T, F, F]
+    batch_all = store.sample_masked_windows(
+        window_size=3,
+        batch_size=600,
+        rng=np.random.default_rng(12),
+        sampling_mode="episode_uniform_all_starts",
+    )
+    ep_counts_all = {ep: int(np.sum(batch_all.episode_ids == ep)) for ep in (0, 1, 2)}
+    for ep, count in ep_counts_all.items():
+        assert 150 <= count <= 250, f"Unexpected episode {ep} count {count}: {ep_counts_all}"
+    # Terminal step at t=0 has length=1 and valid_mask=[True, False, False]
+    term_at_t0 = batch_all.terminated[:, 0]
+    trunc_at_t0 = batch_all.truncated[:, 0]
+    assert np.any(term_at_t0)
+    assert np.any(trunc_at_t0)
+    assert np.all(batch_all.lengths[term_at_t0 | trunc_at_t0] == 1)
+    assert np.all(batch_all.valid_mask[term_at_t0 | trunc_at_t0, 0])
+    assert not np.any(batch_all.valid_mask[term_at_t0 | trunc_at_t0, 1:])
+
+    # uniform_transition also covers terminal & truncated transitions at t=0
+    batch_unif = store.sample_masked_windows(
+        window_size=3,
+        batch_size=300,
+        rng=np.random.default_rng(13),
+        sampling_mode="uniform_transition",
+    )
+    assert np.any(batch_unif.terminated[:, 0])
+    assert np.any(batch_unif.truncated[:, 0])
+    store.close()

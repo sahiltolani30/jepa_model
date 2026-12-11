@@ -177,7 +177,6 @@ def test_minigrid_raw_obs_image_direction_info_mutation_invariance() -> None:
     )
     mutated_adapter = MiniGridPixelAdapter(
         env_id="MiniGrid-DoorKey-5x5-v0",
-        max_steps=10,
         include_goal=False,
         collect_diagnostics=True,
         env=_MutateMiniGridPayloadWrapper(
@@ -207,28 +206,159 @@ def test_minigrid_raw_obs_image_direction_info_mutation_invariance() -> None:
         mutated_adapter.close()
 
 
+def _assert_causal_prefix_invariance(
+    adapter_factory: Any,
+    *,
+    seed: int,
+    prefix_actions: list[int],
+    suffix_actions_a: list[int],
+    suffix_actions_b: list[int],
+) -> None:
+    """Verify observations 0..t are invariant to divergent actions after step t."""
+    a = adapter_factory()
+    b = adapter_factory()
+    try:
+        ra = a.reset(seed=seed, episode_id=0)
+        rb = b.reset(seed=seed, episode_id=0)
+        assert_no_privileged_leakage(ra.observation, include_goal=False)
+        assert_no_privileged_leakage(rb.observation, include_goal=False)
+        assert (
+            ra.observation.to_model_input(include_goal=False)["rgb"].tobytes()
+            == rb.observation.to_model_input(include_goal=False)["rgb"].tobytes()
+        )
+
+        for act in prefix_actions:
+            sa = a.step(act)
+            sb = b.step(act)
+            assert_no_privileged_leakage(sa.observation, include_goal=False)
+            assert_no_privileged_leakage(sb.observation, include_goal=False)
+            assert (
+                sa.observation.to_model_input(include_goal=False)["rgb"].tobytes()
+                == sb.observation.to_model_input(include_goal=False)["rgb"].tobytes()
+            )
+            assert sa.reward == sb.reward
+            assert sa.terminated == sb.terminated
+            assert sa.truncated == sb.truncated
+
+        diverged = False
+        for act_a, act_b in zip(suffix_actions_a, suffix_actions_b, strict=True):
+            sa = a.step(act_a)
+            sb = b.step(act_b)
+            assert_no_privileged_leakage(sa.observation, include_goal=False)
+            assert_no_privileged_leakage(sb.observation, include_goal=False)
+            if (
+                sa.observation.to_model_input(include_goal=False)["rgb"].tobytes()
+                != sb.observation.to_model_input(include_goal=False)["rgb"].tobytes()
+            ):
+                diverged = True
+            if sa.episode_ended or sb.episode_ended:
+                break
+        assert diverged, "Divergent future actions must produce distinct observations"
+    finally:
+        a.close()
+        b.close()
+
+
 def test_episode_split_and_no_future_observation_access(tmp_path: Path) -> None:
     from acwl.config import load_config
     from acwl.data.collector import run_rollout_from_config
     from acwl.data.storage import EpisodeReplayStore
+
+    # (a) Causal future-observation invariance on both Toy and MiniGrid adapters.
+    _assert_causal_prefix_invariance(
+        lambda: ToyEnvAdapter(grid_size=5, max_steps=15, include_goal=False),
+        seed=17,
+        prefix_actions=[1, 2, 1, 0],
+        suffix_actions_a=[2, 2, 2],
+        suffix_actions_b=[3, 0, 3],
+    )
+    _assert_causal_prefix_invariance(
+        lambda: MiniGridPixelAdapter(
+            env_id="MiniGrid-DoorKey-5x5-v0", max_steps=15, include_goal=False
+        ),
+        seed=17,
+        prefix_actions=[1, 2, 0, 2],
+        suffix_actions_a=[1, 2, 2],
+        suffix_actions_b=[0, 2, 1],
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
     cfg = load_config(repo_root / "configs" / "m0_toy_random.yaml")
     res = run_rollout_from_config(cfg, output_dir=tmp_path / "m0_run")
     store = EpisodeReplayStore.load(Path(res["output_dir"]) / "replay")
 
-    # Verify episode IDs form clean, non-overlapping train/test episode splits without materializing frames
+    # (b) Verify deterministic train/val episode split without materializing frames,
+    # and enforce zero train/val overlap across sample_masked_windows, sample_windows, and iter_transitions.
     episode_ids = sorted({rec["episode_id"] for rec in store.metadata_records})
     assert len(episode_ids) == cfg.rollout.num_episodes
-    split_idx = len(episode_ids) // 2
-    train_eps = set(episode_ids[:split_idx])
-    test_eps = set(episode_ids[split_idx:])
-    assert train_eps.isdisjoint(test_eps)
+    train_eps, val_eps = store.train_val_episode_split(val_fraction=0.4, seed=42)
+    assert len(train_eps) > 0 and len(val_eps) > 0
+    assert set(train_eps).isdisjoint(set(val_eps))
+    assert set(train_eps) | set(val_eps) == set(episode_ids)
+    assert store.train_val_episode_split(val_fraction=0.4, seed=42) == (train_eps, val_eps)
     assert store.cached_frame_count == 0
 
-    # Verify AgentObservation exposes only current frame, never future frames
-    for _ in store.iter_transitions():
-        assert "next_obs" not in ALLOWED_OBSERVATION_FIELDS
-        assert "future_obs" not in ALLOWED_OBSERVATION_FIELDS
+    train_batch = store.sample_masked_windows(
+        window_size=3,
+        batch_size=12,
+        rng=np.random.default_rng(0),
+        episode_ids=train_eps,
+    )
+    val_batch = store.sample_masked_windows(
+        window_size=3,
+        batch_size=12,
+        rng=np.random.default_rng(1),
+        episode_ids=val_eps,
+    )
+    sampled_train_eps = {int(ep) for ep in train_batch.episode_ids.tolist()}
+    sampled_val_eps = {int(ep) for ep in val_batch.episode_ids.tolist()}
+    assert sampled_train_eps.issubset(set(train_eps))
+    assert sampled_val_eps.issubset(set(val_eps))
+    assert sampled_train_eps.isdisjoint(sampled_val_eps)
+
+    train_wins = store.sample_windows(
+        window_size=2,
+        batch_size=8,
+        rng=np.random.default_rng(2),
+        episode_ids=train_eps,
+    )
+    val_wins = store.sample_windows(
+        window_size=2,
+        batch_size=8,
+        rng=np.random.default_rng(3),
+        episode_ids=val_eps,
+    )
+    assert all(rec.episode_id in train_eps for win in train_wins for rec in win)
+    assert all(rec.episode_id in val_eps for win in val_wins for rec in win)
+
+    # Verify streamed TransitionRecords reconstruct AgentObservations with only current frame (no future frames)
+    streamed_train = list(store.iter_transitions(episode_ids=train_eps))
+    streamed_val = list(store.iter_transitions(episode_ids=val_eps))
+    assert all(rec.episode_id in train_eps for rec in streamed_train)
+    assert all(rec.episode_id in val_eps for rec in streamed_val)
+    assert len(streamed_train) + len(streamed_val) == len(store)
+
+    streamed_count = 0
+    saw_distinct_next_frame = False
+    for rec in store.iter_transitions():
+        streamed_count += 1
+        obs = AgentObservation(
+            rgb=rec.obs_rgb,
+            env_id=rec.env_id,
+            episode_id=rec.episode_id,
+            step_id=rec.step_id,
+            goal=rec.goal,
+        )
+        assert_no_privileged_leakage(obs, include_goal=False)
+        model_in = obs.to_model_input(include_goal=False)
+        assert set(model_in.keys()) == {"rgb"}
+        assert model_in["rgb"].tobytes() == rec.obs_rgb.tobytes()
+        assert "next_obs_rgb" not in vars(obs)
+        assert "next_obs_frame_id" not in vars(obs)
+        if rec.obs_frame_id != rec.next_obs_frame_id:
+            saw_distinct_next_frame = True
+            assert model_in["rgb"].tobytes() != rec.next_obs_rgb.tobytes()
+    assert streamed_count == len(store)
+    assert saw_distinct_next_frame
     store.close()
 

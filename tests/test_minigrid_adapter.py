@@ -322,3 +322,165 @@ def test_minigrid_random_rollout_end_to_end_persistence(tmp_path: Path) -> None:
     assert len(ep0) > 0 and len(ep1) > 0
     assert ep0[-1].terminated or ep0[-1].truncated
     assert ep1[-1].terminated or ep1[-1].truncated
+
+
+def test_minigrid_adapter_rejects_conflicting_env_and_invalid_render_mode() -> None:
+    with pytest.raises(ValueError, match="render_mode"):
+        MiniGridPixelAdapter(
+            env_id="MiniGrid-Empty-5x5-v0",
+            env_kwargs={"render_mode": "human"},
+        )
+    with pytest.raises(ValueError, match="render_mode"):
+        MiniGridPixelAdapter(
+            env_id="MiniGrid-Empty-5x5-v0",
+            env_kwargs={"render_mode": "rgb_array"},
+        )
+
+    valid_env = gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=10)
+    try:
+        with pytest.raises(ValueError, match="max_steps"):
+            MiniGridPixelAdapter(
+                env_id="MiniGrid-Empty-5x5-v0",
+                max_steps=5,
+                env=valid_env,
+            )
+        with pytest.raises(ValueError, match="env_kwargs"):
+            MiniGridPixelAdapter(
+                env_id="MiniGrid-Empty-5x5-v0",
+                env_kwargs={"max_steps": 5},
+                env=valid_env,
+            )
+    finally:
+        valid_env.close()
+
+    no_rm_env = gym.make("MiniGrid-Empty-5x5-v0")
+    try:
+        with pytest.raises(ValueError, match="render_mode='rgb_array'"):
+            MiniGridPixelAdapter(
+                env_id="MiniGrid-Empty-5x5-v0",
+                env=no_rm_env,
+            )
+    finally:
+        no_rm_env.close()
+
+
+class _PartialFinalInfoAutoresetWrapper(gym.Wrapper[Any, Any, Any, Any]):
+    """Simulates a same-step autoreset wrapper emitting final_info + final_rgb without final_observation."""
+
+    def __init__(
+        self,
+        env: gym.Env[Any, Any],
+        *,
+        final_info_override: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(env)
+        self._final_info_override = final_info_override
+
+    def step(self, action: Any) -> tuple[Any, float, bool, bool, dict[str, Any]]:
+        obs, reward, terminated, truncated, info = self.env.step(action)
+        info_dict = dict(info) if info is not None else {}
+        if terminated or truncated:
+            final_rgb = info_dict.pop("final_rgb", None)
+            if final_rgb is None:
+                frame = self.env.render()
+                if isinstance(frame, np.ndarray):
+                    final_rgb = np.ascontiguousarray(frame.copy())
+            final_info = (
+                dict(self._final_info_override)
+                if self._final_info_override is not None
+                else dict(info_dict)
+            )
+            reset_obs, reset_info = self.env.reset()
+            out_info = dict(reset_info) if reset_info is not None else {}
+            # Simulate next episode info carrying a distinct mission that must not leak into final step.
+            out_info["mission"] = "next episode mission"
+            out_info["final_info"] = final_info
+            if final_rgb is not None:
+                out_info["final_rgb"] = final_rgb
+            return reset_obs, float(reward), bool(terminated), bool(truncated), out_info
+        return obs, float(reward), bool(terminated), bool(truncated), info_dict
+
+
+def test_minigrid_same_step_autoreset_preserves_goal_with_capture_and_partial_final_info() -> None:
+    ref_adapter = MiniGridPixelAdapter(
+        env_id="MiniGrid-Empty-5x5-v0",
+        max_steps=20,
+        include_goal=True,
+    )
+    auto_adapter = MiniGridPixelAdapter(
+        env_id="MiniGrid-Empty-5x5-v0",
+        include_goal=True,
+        env=_SameStepAutoresetWrapper(
+            CapturePreResetWrapper(
+                gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=20)
+            )
+        ),
+    )
+    try:
+        r_ref = ref_adapter.reset(seed=0, episode_id=0)
+        r_auto = auto_adapter.reset(seed=0, episode_id=0)
+        assert isinstance(r_auto.observation.goal, str) and r_auto.observation.goal
+        assert r_auto.observation.goal == r_ref.observation.goal
+
+        for act in [2, 2, 1, 2]:
+            s_auto = auto_adapter.step(act)
+            s_ref = ref_adapter.step(act)
+            assert s_auto.observation.goal == s_ref.observation.goal
+
+        final_ref = ref_adapter.step(2)
+        final_auto = auto_adapter.step(2)
+        assert final_auto.terminated is True
+        assert np.array_equal(final_auto.observation.rgb, final_ref.observation.rgb)
+        assert final_auto.observation.goal == final_ref.observation.goal
+    finally:
+        ref_adapter.close()
+        auto_adapter.close()
+
+    # Partial autoreset without final_observation: uses final_info['mission'] or ['goal'], else cached reset goal.
+    for override, expected_fn in [
+        ({"mission": "explicit final mission"}, lambda _g: "explicit final mission"),
+        ({"goal": "explicit final goal"}, lambda _g: "explicit final goal"),
+        ({}, lambda g: g),
+    ]:
+        partial_adapter = MiniGridPixelAdapter(
+            env_id="MiniGrid-Empty-5x5-v0",
+            include_goal=True,
+            env=_PartialFinalInfoAutoresetWrapper(
+                CapturePreResetWrapper(
+                    gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=2)
+                ),
+                final_info_override=override,
+            ),
+        )
+        try:
+            reset_res = partial_adapter.reset(seed=0, episode_id=0)
+            initial_goal = reset_res.observation.goal
+            assert isinstance(initial_goal, str) and initial_goal
+            s1 = partial_adapter.step(1)
+            assert not s1.episode_ended
+            s2 = partial_adapter.step(1)
+            assert s2.truncated is True
+            assert s2.observation.goal == expected_fn(initial_goal)
+        finally:
+            partial_adapter.close()
+
+    # When include_goal=False, partial autoreset must still keep goal=None.
+    no_goal_adapter = MiniGridPixelAdapter(
+        env_id="MiniGrid-Empty-5x5-v0",
+        include_goal=False,
+        env=_PartialFinalInfoAutoresetWrapper(
+            CapturePreResetWrapper(
+                gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array", max_steps=2)
+            ),
+            final_info_override={"mission": "should not leak"},
+        ),
+    )
+    try:
+        r0 = no_goal_adapter.reset(seed=0, episode_id=0)
+        assert r0.observation.goal is None
+        no_goal_adapter.step(1)
+        s2 = no_goal_adapter.step(1)
+        assert s2.truncated is True
+        assert s2.observation.goal is None
+    finally:
+        no_goal_adapter.close()

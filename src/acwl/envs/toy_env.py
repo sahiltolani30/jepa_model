@@ -163,26 +163,38 @@ class ToyEnvAdapter(GymnasiumPixelAdapter):
         self,
         *,
         env_id: str = "acwl/DeterministicToy-v0",
-        grid_size: int = 5,
-        max_steps: int = 25,
-        cell_px: int = 8,
-        randomize_goal: bool = False,
+        grid_size: int | None = None,
+        max_steps: int | None = None,
+        cell_px: int | None = None,
+        randomize_goal: bool | None = None,
         include_goal: bool = False,
         collect_diagnostics: bool = False,
         action_repeat: int = 1,
         env: gym.Env[Any, Any] | None = None,
     ) -> None:
-        target_env = (
-            env
-            if env is not None
-            else DeterministicToyEnv(
-                grid_size=grid_size,
-                max_steps=max_steps,
-                cell_px=cell_px,
-                randomize_goal=randomize_goal,
+        if env is not None:
+            if any(
+                param is not None
+                for param in (grid_size, max_steps, cell_px, randomize_goal)
+            ):
+                raise ValueError(
+                    "Cannot specify 'grid_size', 'max_steps', 'cell_px', or 'randomize_goal' "
+                    "when passing an explicit 'env' instance."
+                )
+            render_mode = getattr(env, "render_mode", None)
+            if render_mode is not None and render_mode != "rgb_array":
+                raise ValueError(
+                    f"Injected env must have render_mode='rgb_array' (or None if unset), got {render_mode!r}."
+                )
+            target_env = env
+        else:
+            target_env = DeterministicToyEnv(
+                grid_size=5 if grid_size is None else grid_size,
+                max_steps=25 if max_steps is None else max_steps,
+                cell_px=8 if cell_px is None else cell_px,
+                randomize_goal=False if randomize_goal is None else randomize_goal,
                 render_mode="rgb_array",
             )
-        )
         super().__init__(
             target_env,
             env_id=env_id,

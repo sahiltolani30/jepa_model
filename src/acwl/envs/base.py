@@ -220,6 +220,7 @@ class GymnasiumPixelAdapter(ABC):
         self._episode_active = False
         self._episode_ended = False
         self._last_seed: int | None = None
+        self._current_goal: str | None = None
 
     @property
     def env_id(self) -> str:
@@ -302,6 +303,14 @@ class GymnasiumPixelAdapter(ABC):
             autoreset_detected=autoreset_detected,
         )
         goal = self._extract_goal(raw_obs) if self._include_goal else None
+        if self._include_goal and goal is None and autoreset_detected and raw_obs is None:
+            for key in ("mission", "goal"):
+                candidate = info.get(key)
+                if isinstance(candidate, str):
+                    goal = candidate
+                    break
+            if goal is None:
+                goal = self._current_goal
         return AgentObservation(
             rgb=rgb,
             env_id=self._env_id,
@@ -335,6 +344,7 @@ class GymnasiumPixelAdapter(ABC):
 
         self._episode_active = True
         self._episode_ended = False
+        self._current_goal = None
 
         observation = self._make_observation(
             raw_obs,
@@ -343,6 +353,7 @@ class GymnasiumPixelAdapter(ABC):
             outer_info=info_dict,
             autoreset_detected=False,
         )
+        self._current_goal = observation.goal
         diagnostics = (
             self._extract_diagnostics(
                 raw_obs,
@@ -416,6 +427,8 @@ class GymnasiumPixelAdapter(ABC):
             outer_info=outer_info,
             autoreset_detected=autoreset_detected,
         )
+        if self._include_goal and not autoreset_detected and observation.goal is not None:
+            self._current_goal = observation.goal
         diagnostics = (
             self._extract_diagnostics(
                 final_obs,
