@@ -118,6 +118,11 @@ def compute_latent_diagnostics(
     }
 
 
+def _accum_dtype(device: torch.device | str) -> torch.dtype:
+    """Return float32 on MPS (which lacks float64 support) and float64 elsewhere."""
+    return torch.float32 if torch.device(device).type == "mps" else torch.float64
+
+
 def check_finite_loss_and_grads(loss: torch.Tensor, module: nn.Module) -> float:
     """Verify loss and all non-None parameter gradients are finite; return global L2 grad norm."""
     if not isinstance(loss, torch.Tensor):
@@ -132,8 +137,8 @@ def check_finite_loss_and_grads(loss: torch.Tensor, module: nn.Module) -> float:
         grad = param.grad.detach()
         if not bool(torch.isfinite(grad).all().item()):
             raise NonFiniteTrainingError(f"Non-finite gradient detected in parameter '{name}'")
-        g64 = grad.to(dtype=torch.float64)
-        sq_norm += float(torch.sum(g64 * g64).item())
+        g_acc = grad.to(dtype=_accum_dtype(grad.device))
+        sq_norm += float(torch.sum(g_acc * g_acc).item())
 
     grad_norm = math.sqrt(sq_norm)
     if not math.isfinite(grad_norm):

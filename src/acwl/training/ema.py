@@ -66,6 +66,11 @@ def _validate_matching_modules(online: nn.Module, target: nn.Module) -> None:
             )
 
 
+def _accum_dtype(device: torch.device | str) -> torch.dtype:
+    """Return float32 on MPS (which lacks float64 support) and float64 elsewhere."""
+    return torch.float32 if torch.device(device).type == "mps" else torch.float64
+
+
 def ema_parameter_distance(online: nn.Module, target: nn.Module) -> float:
     """Compute the global L2 distance between online and target parameters."""
     _validate_matching_modules(online, target)
@@ -74,8 +79,9 @@ def ema_parameter_distance(online: nn.Module, target: nn.Module) -> float:
         for (_, o_param), (_, t_param) in zip(
             online.named_parameters(), target.named_parameters(), strict=True
         ):
-            diff = o_param.detach().to(dtype=torch.float64) - t_param.detach().to(
-                device=o_param.device, dtype=torch.float64
+            acc_dtype = _accum_dtype(o_param.device)
+            diff = o_param.detach().to(dtype=acc_dtype) - t_param.detach().to(
+                device=o_param.device, dtype=acc_dtype
             )
             sq_sum += float(torch.sum(diff * diff).item())
     return math.sqrt(sq_sum)

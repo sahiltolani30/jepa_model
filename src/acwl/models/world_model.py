@@ -26,6 +26,11 @@ class WorldModelOutput:
     action_embeds: torch.Tensor
 
 
+def _accum_dtype(device: torch.device | str) -> torch.dtype:
+    """Return float32 on MPS (which lacks float64 support) and float64 elsewhere."""
+    return torch.float32 if torch.device(device).type == "mps" else torch.float64
+
+
 def _validate_ema_decay(decay: float) -> float:
     """Validate EMA decay rate in [0.0, 1.0], rejecting booleans and non-finite values."""
     if isinstance(decay, bool) or not isinstance(decay, (int, float)):
@@ -343,13 +348,15 @@ class WorldModel(nn.Module):
 
             self.target_encoder.eval()
 
-            sq_sum = torch.zeros((), dtype=torch.float64, device=next(self.online_encoder.parameters()).device)
+            online_device = next(self.online_encoder.parameters()).device
+            acc_dtype = _accum_dtype(online_device)
+            sq_sum = torch.zeros((), dtype=acc_dtype, device=online_device)
             for p_on, p_tgt in zip(
                 self.online_encoder.parameters(),
                 self.target_encoder.parameters(),
                 strict=True,
             ):
-                diff = (p_on.detach() - p_tgt.detach()).to(dtype=torch.float64)
+                diff = (p_on.detach() - p_tgt.detach()).to(dtype=acc_dtype)
                 sq_sum = sq_sum + torch.sum(diff * diff)
             return float(torch.sqrt(sq_sum).item())
 
