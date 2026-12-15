@@ -333,7 +333,11 @@ def _load_counterfactual_index_mapping(
         if not isinstance(sample, dict):
             raise ValueError(f"samples[{idx}] in {path} must be a dict")
         if "episode_key" in sample:
-            ep = validate_episode_key(sample["episode_key"], f"samples[{idx}].episode_key")
+            raw_ep = sample["episode_key"]
+            ep = validate_episode_key(
+                tuple(raw_ep) if isinstance(raw_ep, list) else raw_ep,
+                f"samples[{idx}].episode_key",
+            )
         else:
             ep = validate_episode_key(
                 (sample.get("env_id"), sample.get("run_id"), sample.get("episode_id")),

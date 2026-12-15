@@ -3,6 +3,7 @@
 from acwl.training.checkpoint import load_checkpoint, save_checkpoint
 from acwl.training.dataset import M2SequenceBatch, ReplaySequenceSampler
 from acwl.training.m3_dataset import M3ReplaySampler, M3SequenceBatch
+from acwl.training.m3_experiment import M3_ABLATION_CONDITIONS, run_m3_experiment
 from acwl.training.m3_trainer import (
     CalibrationResult,
     M3Trainer,
@@ -40,6 +41,7 @@ __all__ = [
     "InvalidBatchError",
     "M2SequenceBatch",
     "M2Trainer",
+    "M3_ABLATION_CONDITIONS",
     "M3ReplaySampler",
     "M3SequenceBatch",
     "M3Trainer",
@@ -61,6 +63,7 @@ __all__ = [
     "load_checkpoint",
     "masked_huber_prediction_loss",
     "populate_episodic_store",
+    "run_m3_experiment",
     "save_checkpoint",
     "sync_target_network",
     "update_ema",
