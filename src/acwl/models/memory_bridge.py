@@ -144,8 +144,10 @@ class MemoryConditionedBridge(nn.Module):
         q = self.q_proj(self.q_norm(z_hat_base))
         q = q.view(batch_size, num_tokens, self.num_heads, self.head_dim).transpose(1, 2)
 
-        weighted_deltas = retrieved.outcome_deltas * retrieved.weights.unsqueeze(-1).unsqueeze(-1)
-        kv_in = weighted_deltas.reshape(batch_size, top_m * ret_n_mem, self.latent_dim)
+        # Build K, V from unscaled outcome_deltas and apply log(weights) retrieval prior to logits (R8).
+        kv_in = retrieved.outcome_deltas.reshape(
+            batch_size, top_m * ret_n_mem, self.latent_dim
+        )
         k = self.k_proj(kv_in).view(
             batch_size, top_m * ret_n_mem, self.num_heads, self.head_dim
         ).transpose(1, 2)
@@ -153,12 +155,26 @@ class MemoryConditionedBridge(nn.Module):
             batch_size, top_m * ret_n_mem, self.num_heads, self.head_dim
         ).transpose(1, 2)
 
+        token_weights = (
+            retrieved.weights.unsqueeze(-1)
+            .expand(batch_size, top_m, ret_n_mem)
+            .reshape(batch_size, top_m * ret_n_mem)
+        )
         kv_valid = (
             retrieved.valid_mask.unsqueeze(-1)
             .expand(batch_size, top_m, ret_n_mem)
             .reshape(batch_size, top_m * ret_n_mem)
+            & (token_weights > 0.0)
         )
-        logits = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(float(self.head_dim))
+        log_prior = torch.where(
+            token_weights > 0.0,
+            torch.log(token_weights.clamp_min(1e-12)),
+            torch.zeros_like(token_weights),
+        )
+        logits = (
+            torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(float(self.head_dim))
+            + log_prior.unsqueeze(1).unsqueeze(2)
+        )
         attn_weights = safe_masked_softmax(
             logits,
             kv_valid.unsqueeze(1).unsqueeze(2).expand_as(logits),

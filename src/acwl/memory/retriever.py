@@ -581,13 +581,19 @@ class MemoryRetriever:
             mem_split_codes,
             mem_env_codes,
             mem_ep_codes,
-            mem_start_codes,
-            mem_obs_codes,
-            mem_next_obs_codes,
+            _mem_start_codes,
+            _mem_obs_codes,
+            _mem_next_obs_codes,
         ) = self.store.intern_codes_view()
+        (
+            src_ep_codes,
+            src_step_ids,
+            src_start_codes,
+            src_obs_codes,
+            src_next_obs_codes,
+        ) = self.store.source_provenance_codes_view()
         mem_actions = self.store.action_tokens_view()
         mem_repeats = self.store.action_repeats_view()
-        mem_step_ids = self.store.step_ids_view()
 
         q_env_codes = torch.tensor(
             [self.store.lookup_env_code(e) for e in query_meta.env_ids],
@@ -601,13 +607,15 @@ class MemoryRetriever:
         )
         q_anchors = query_meta.anchor_steps.to(device=device)
 
-        # R6 split policy.
+        src_valid = src_ep_codes.unsqueeze(0) >= 0
+
+        # R6 split policy + R1 multi-source conservative isolation.
         if query_meta.split_tag == "online" and self.allow_online_retrieval:
-            online_same_ep_causal = (
-                (mem_split_codes.unsqueeze(0) == 1)
-                & (mem_ep_codes.unsqueeze(0) == q_ep_codes.unsqueeze(1))
-                & (mem_step_ids.unsqueeze(0) < q_anchors.unsqueeze(1))
+            online_src_ok = (~src_valid) | (
+                (src_ep_codes.unsqueeze(0) == q_ep_codes.view(batch_size, 1, 1))
+                & (src_step_ids.unsqueeze(0) < q_anchors.view(batch_size, 1, 1))
             )
+            online_same_ep_causal = (mem_split_codes.unsqueeze(0) == 1) & online_src_ok.all(dim=-1)
             e_split = (mem_split_codes.unsqueeze(0) == 0) | online_same_ep_causal
         else:
             e_split = (mem_split_codes == 0).unsqueeze(0).expand(batch_size, store_len)
@@ -616,9 +624,9 @@ class MemoryRetriever:
             mem_repeats.unsqueeze(0) == action_repeats.unsqueeze(1)
         )
         e_causal = ~(
-            (mem_ep_codes.unsqueeze(0) == q_ep_codes.unsqueeze(1))
-            & (mem_step_ids.unsqueeze(0) >= q_anchors.unsqueeze(1))
-        )
+            (src_ep_codes.unsqueeze(0) == q_ep_codes.view(batch_size, 1, 1))
+            & (src_step_ids.unsqueeze(0) >= q_anchors.view(batch_size, 1, 1))
+        ).any(dim=-1)
 
         has_start = torch.tensor(
             [s is not None for s in query_meta.starting_state_ids],
@@ -630,9 +638,10 @@ class MemoryRetriever:
             dtype=torch.int64,
             device=device,
         )
-        e_sibling = (~has_start.unsqueeze(1)) | (
-            mem_start_codes.unsqueeze(0) != q_start_codes.unsqueeze(1)
-        )
+        any_sibling_match = (
+            src_start_codes.unsqueeze(0) == q_start_codes.view(batch_size, 1, 1)
+        ).any(dim=-1)
+        e_sibling = (~has_start.unsqueeze(1)) | (~any_sibling_match)
 
         e_struct = e_split & e_env_rep & e_causal & e_sibling
 
@@ -647,11 +656,13 @@ class MemoryRetriever:
                 dtype=torch.int64,
                 device=device,
             )
+            any_clone_frames = (
+                (src_obs_codes.unsqueeze(0) == q_obs_codes.view(batch_size, 1, 1))
+                & (src_next_obs_codes.unsqueeze(0) == q_next_codes.view(batch_size, 1, 1))
+            ).any(dim=-1)
             is_exact_clone = (
-                (mem_obs_codes.unsqueeze(0) == q_obs_codes.unsqueeze(1))
-                & (mem_actions.unsqueeze(0) == eff_action.unsqueeze(1))
-                & (mem_next_obs_codes.unsqueeze(0) == q_next_codes.unsqueeze(1))
-            )
+                mem_actions.unsqueeze(0) == eff_action.unsqueeze(1)
+            ) & any_clone_frames
             e_struct = e_struct & (~is_exact_clone)
 
         m_exact = mem_actions.unsqueeze(0) == eff_action.unsqueeze(1)
@@ -723,12 +734,17 @@ class MemoryRetriever:
             - self.w_rec * age_norm
         )
 
-        # Strict partition above invalid entries + deterministic (score DESC, memory_idx ASC) tie-break.
-        min_valid = float(score[tilde_e].min().item()) - 1.0
-        masked_scores = torch.where(tilde_e, score, score.new_full((), min_valid))
-        sorted_scores, sorted_idx = torch.sort(
-            masked_scores, dim=-1, descending=True, stable=True
+        # Strict validity-first partition + deterministic (score DESC, memory_idx ASC) tie-break (R7).
+        # Stage 1 sorts all finite scores DESC with stable memory_idx ASC tie-break;
+        # Stage 2 stable-sorts validity DESC so every valid slot strictly precedes every invalid slot.
+        safe_score_for_sort = torch.where(tilde_e, score, torch.zeros_like(score))
+        sorted_scores_1, sorted_idx_1 = torch.sort(
+            safe_score_for_sort, dim=-1, descending=True, stable=True
         )
+        valid_1 = tilde_e.gather(1, sorted_idx_1).to(dtype=torch.float32)
+        _, order_2 = torch.sort(valid_1, dim=-1, descending=True, stable=True)
+        sorted_idx = sorted_idx_1.gather(1, order_2)
+        sorted_scores = sorted_scores_1.gather(1, order_2)
 
         k_take = min(self.top_m, store_len)
         sel_idx = sorted_idx[:, :k_take]
@@ -796,10 +812,8 @@ class MemoryRetriever:
         )
 
         if record_hits:
-            hit_step = max(self.store.logical_clock, int(q_anchors.max().item()))
             self.store.record_hits(
                 retrieved_indices[sel_valid],
-                current_step=hit_step,
                 allow_online_hit_updates=self.allow_online_hit_updates,
             )
 

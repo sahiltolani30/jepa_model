@@ -33,6 +33,8 @@ from acwl.training.m3_dataset import M3ReplaySampler
 from acwl.training.m3_trainer import (
     M3Trainer,
     calibrate_memory_on_val,
+    evaluate_counterfactual_ranking,
+    evaluate_static_toggle_h1,
     populate_episodic_store,
 )
 from acwl.training.trainer import M2Trainer, TrainerConfig
@@ -127,6 +129,130 @@ def _build_trainer_config(config: M3ExperimentConfig) -> TrainerConfig:
     )
 
 
+def _sanitize_json_obj(obj: Any) -> Any:
+    """Recursively replace non-finite floats with ``None`` for strict JSON output."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_obj(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_obj(v) for v in obj]
+    return obj
+
+
+def _split_three_way_counterfactual(
+    episodes_meta: Sequence[dict[str, Any]],
+    *,
+    val_fraction: float,
+    test_fraction: float,
+    seed: int,
+) -> tuple[
+    tuple[EpisodeKey, ...],
+    tuple[EpisodeKey, ...],
+    tuple[EpisodeKey, ...],
+    dict[str, list[str]],
+]:
+    """Partition counterfactual episodes into 3 ``starting_state_id``-disjoint splits (R10)."""
+    state_to_keys: dict[str, list[EpisodeKey]] = {}
+    for ep in episodes_meta:
+        s_id = ep.get("starting_state_id")
+        if not isinstance(s_id, str) or not s_id:
+            raise ValueError("Every counterfactual episode must have a non-empty starting_state_id")
+        raw_key = ep.get("episode_key")
+        if raw_key is not None:
+            if not isinstance(raw_key, (list, tuple)) or len(raw_key) != 3:
+                raise ValueError(f"Invalid counterfactual episode_key: {raw_key!r}")
+            ep_key: EpisodeKey = (str(raw_key[0]), str(raw_key[1]), int(raw_key[2]))
+        elif "env_id" in ep and "run_id" in ep and "episode_id" in ep:
+            ep_key = (str(ep["env_id"]), str(ep["run_id"]), int(ep["episode_id"]))
+        else:
+            raise ValueError(f"Counterfactual entry missing episode identity: {ep!r}")
+        state_to_keys.setdefault(s_id, []).append(ep_key)
+
+    unique_states = sorted(state_to_keys.keys())
+    n_states = len(unique_states)
+    if n_states < 3:
+        raise ValueError(
+            f"Cannot form a valid 3-way train/val/test counterfactual split: "
+            f"need >= 3 distinct starting_state_ids, got {n_states}"
+        )
+
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(n_states)
+    shuffled_states = [unique_states[int(i)] for i in perm]
+
+    n_val = max(1, min(int(round(val_fraction * n_states)), n_states - 2))
+    n_test = max(1, min(int(round(test_fraction * n_states)), n_states - 1 - n_val))
+    n_train = n_states - n_val - n_test
+    if n_train < 1 or n_val < 1 or n_test < 1:
+        raise ValueError(
+            f"Invalid 3-way split counts: train={n_train}, val={n_val}, test={n_test}"
+        )
+
+    train_states = sorted(shuffled_states[:n_train])
+    val_states = sorted(shuffled_states[n_train : n_train + n_val])
+    test_states = sorted(shuffled_states[n_train + n_val :])
+
+    if (
+        (set(train_states) & set(val_states))
+        or (set(train_states) & set(test_states))
+        or (set(val_states) & set(test_states))
+    ):
+        raise RuntimeError("starting_state_id overlap across train/val/test splits")
+
+    train_keys = tuple(k for s in train_states for k in sorted(state_to_keys[s]))
+    val_keys = tuple(k for s in val_states for k in sorted(state_to_keys[s]))
+    test_keys = tuple(k for s in test_states for k in sorted(state_to_keys[s]))
+    return (
+        train_keys,
+        val_keys,
+        test_keys,
+        {
+            "train_starting_state_ids": train_states,
+            "val_starting_state_ids": val_states,
+            "test_starting_state_ids": test_states,
+        },
+    )
+
+
+def _split_three_way_episodes(
+    store: EpisodeReplayStore,
+    *,
+    env_id: str,
+    val_fraction: float,
+    test_fraction: float,
+    seed: int,
+) -> tuple[tuple[EpisodeKey, ...], tuple[EpisodeKey, ...], tuple[EpisodeKey, ...]]:
+    """Partition non-counterfactual episodes into 3 strictly disjoint ``EpisodeKey`` splits."""
+    all_keys = sorted(
+        {
+            (str(m["env_id"]), str(m["run_id"]), int(m["episode_id"]))
+            for m in store._meta_records
+            if str(m["env_id"]) == env_id
+        }
+    )
+    n_eps = len(all_keys)
+    if n_eps < 3:
+        raise ValueError(
+            f"Cannot form a valid 3-way train/val/test episode split: need >= 3 episodes, got {n_eps}"
+        )
+    rng = np.random.default_rng(seed)
+    perm = rng.permutation(n_eps)
+    shuffled = [all_keys[int(i)] for i in perm]
+    n_val = max(1, min(int(round(val_fraction * n_eps)), n_eps - 2))
+    n_test = max(1, min(int(round(test_fraction * n_eps)), n_eps - 1 - n_val))
+    n_train = n_eps - n_val - n_test
+    if n_train < 1 or n_val < 1 or n_test < 1:
+        raise ValueError(
+            f"Invalid 3-way episode split counts: train={n_train}, val={n_val}, test={n_test}"
+        )
+    return (
+        tuple(sorted(shuffled[:n_train])),
+        tuple(sorted(shuffled[n_train : n_train + n_val])),
+        tuple(sorted(shuffled[n_train + n_val :])),
+    )
+
+
 def _prepare_replay_and_splits(
     config: M3ExperimentConfig,
     logger: logging.Logger,
@@ -138,9 +264,11 @@ def _prepare_replay_and_splits(
     ActionSpaceSpec,
     tuple[EpisodeKey, ...],
     tuple[EpisodeKey, ...],
+    tuple[EpisodeKey, ...],
+    dict[str, list[str]],
     Path | None,
 ]:
-    """Load or collect replay data and build disjoint train/val ``EpisodeKey`` splits."""
+    """Load or collect replay data and build 3-way disjoint train/val/test splits (R10)."""
     replay_dir = Path(config.training.replay_dir)
     cf_index_path: Path | None = (
         Path(config.counterfactual_index_path)
@@ -149,6 +277,11 @@ def _prepare_replay_and_splits(
     )
 
     adapter = build_env_adapter(config.env)
+    split_state_meta: dict[str, list[str]] = {
+        "train_starting_state_ids": [],
+        "val_starting_state_ids": [],
+        "test_starting_state_ids": [],
+    }
     try:
         action_spec = adapter.action_space_spec
         if cf_index_path is not None:
@@ -160,13 +293,34 @@ def _prepare_replay_and_splits(
             cf_replay_dir = cf_index_path.parent / "replay"
             target_replay = cf_replay_dir if (cf_replay_dir / "transitions.jsonl").exists() else replay_dir
             store = EpisodeReplayStore.load(target_replay)
-            train_keys = tuple(tuple(k) for k in cf_payload["train_episode_keys"])  # type: ignore[misc]
-            val_keys = tuple(tuple(k) for k in cf_payload["val_episode_keys"])  # type: ignore[misc]
-            return store, action_spec, train_keys, val_keys, cf_index_path
-
-        if (replay_dir / "transitions.jsonl").exists() and not force_recollect:
+            raw_entries = cf_payload.get("samples") or cf_payload.get("episodes")
+            if raw_entries:
+                train_keys, val_keys, test_keys, split_state_meta = (
+                    _split_three_way_counterfactual(
+                        raw_entries,
+                        val_fraction=config.training.val_fraction,
+                        test_fraction=config.test_fraction,
+                        seed=config.training.seed,
+                    )
+                )
+            elif "test_episode_keys" in cf_payload:
+                train_keys = tuple(tuple(k) for k in cf_payload["train_episode_keys"])  # type: ignore[misc]
+                val_keys = tuple(tuple(k) for k in cf_payload["val_episode_keys"])  # type: ignore[misc]
+                test_keys = tuple(tuple(k) for k in cf_payload["test_episode_keys"])  # type: ignore[misc]
+            else:
+                raise ValueError(
+                    f"Counterfactual index at {cf_index_path} cannot form a 3-way train/val/test split"
+                )
+        elif (replay_dir / "transitions.jsonl").exists() and not force_recollect:
             logger.info("Loading existing replay store from %s", replay_dir)
             store = EpisodeReplayStore.load(replay_dir)
+            train_keys, val_keys, test_keys = _split_three_way_episodes(
+                store,
+                env_id=config.env.env_id,
+                val_fraction=config.training.val_fraction,
+                test_fraction=config.test_fraction,
+                seed=config.training.seed,
+            )
         elif config.env.backend == "minigrid" and (
             counterfactual_num_states is None or counterfactual_num_states > 0
         ):
@@ -174,7 +328,7 @@ def _prepare_replay_and_splits(
             num_states = (
                 counterfactual_num_states
                 if counterfactual_num_states is not None
-                else max(4, min(20, config.training.collect_episodes // 3 or 4))
+                else max(6, min(20, config.training.collect_episodes // 3 or 6))
             )
             cf_out_dir = Path(config.training.output_dir) / "counterfactual_data"
             logger.info(
@@ -193,13 +347,19 @@ def _prepare_replay_and_splits(
                 horizon=config.loss.prediction_horizon,
             )
             store = EpisodeReplayStore.load(cf_res.replay_dir)
-            return (
-                store,
-                action_spec,
-                tuple(cf_res.train_episode_keys),
-                tuple(cf_res.val_episode_keys),
-                cf_res.index_path,
+            cf_payload = json.loads(cf_res.index_path.read_text(encoding="utf-8"))
+            cf_entries = cf_payload.get("samples") or cf_payload.get("episodes")
+            if not cf_entries:
+                raise ValueError("Collected counterfactual index contains no samples")
+            train_keys, val_keys, test_keys, split_state_meta = (
+                _split_three_way_counterfactual(
+                    cf_entries,
+                    val_fraction=config.training.val_fraction,
+                    test_fraction=config.test_fraction,
+                    seed=config.training.seed,
+                )
             )
+            cf_index_path = cf_res.index_path
         else:
             logger.info(
                 "Collecting %d episodes into %s for env %s",
@@ -224,22 +384,27 @@ def _prepare_replay_and_splits(
                 save=False,
             )
             store.save(mode="overwrite" if force_recollect else "error")
+            train_keys, val_keys, test_keys = _split_three_way_episodes(
+                store,
+                env_id=config.env.env_id,
+                val_fraction=config.training.val_fraction,
+                test_fraction=config.test_fraction,
+                seed=config.training.seed,
+            )
     finally:
         adapter.close()
 
-    train_keys, val_keys = store.train_val_episode_key_split(
-        val_fraction=config.training.val_fraction,
-        seed=config.training.seed,
-        env_id=config.env.env_id,
-    )
-    if not train_keys or not val_keys:
+    if not train_keys or not val_keys or not test_keys:
         raise ValueError(
-            f"Both train and val splits must be non-empty; got train={len(train_keys)}, val={len(val_keys)}"
+            f"All 3 splits must be non-empty; got train={len(train_keys)}, val={len(val_keys)}, test={len(test_keys)}"
         )
-    overlap = set(train_keys) & set(val_keys)
-    if overlap:
-        raise RuntimeError(f"Train/val EpisodeKey overlap detected: {sorted(overlap)}")
-    return store, action_spec, train_keys, val_keys, cf_index_path
+    if (
+        (set(train_keys) & set(val_keys))
+        or (set(train_keys) & set(test_keys))
+        or (set(val_keys) & set(test_keys))
+    ):
+        raise RuntimeError("EpisodeKey overlap detected across train/val/test splits")
+    return store, action_spec, train_keys, val_keys, test_keys, split_state_meta, cf_index_path
 
 
 def _obtain_frozen_base_model(
@@ -340,6 +505,7 @@ def _make_store(
         tau_insert=config.memory.tau_insert,
         diversity_fraction=config.memory.diversity_fraction,
         eviction_weights=config.memory.eviction_weights,
+        max_sources_per_record=config.memory.max_sources_per_record,
         allow_online_records=False,
         seed=config.training.seed,
         device=device,
@@ -380,10 +546,14 @@ def _aggregate_condition_stats(
         for m_name in metric_names:
             vals = [float(seed_res[cond][m_name]) for seed_res in per_seed_results]
             arr = np.asarray(vals, dtype=np.float64)
-            cond_stats[m_name] = {
-                "mean": float(np.mean(arr)),
-                "std": float(np.std(arr, ddof=0)),
-            }
+            finite = arr[np.isfinite(arr)]
+            if finite.size == 0:
+                cond_stats[m_name] = {"mean": float("nan"), "std": float("nan")}
+            else:
+                cond_stats[m_name] = {
+                    "mean": float(np.mean(finite)),
+                    "std": float(np.std(finite, ddof=0)),
+                }
         summary[cond] = cond_stats
     return summary
 
@@ -408,14 +578,77 @@ def run_m3_experiment(
         seed_state = seed_everything(config.training.seed)
         dev = canonical_device(config.training.device)
 
-        store, action_spec, train_keys, val_keys, cf_index_path = (
-            _prepare_replay_and_splits(
-                config,
-                logger,
-                force_recollect=force_recollect,
-                counterfactual_num_states=counterfactual_num_states,
-            )
+        (
+            store,
+            action_spec,
+            train_keys,
+            val_keys,
+            test_keys,
+            split_state_meta,
+            cf_index_path,
+        ) = _prepare_replay_and_splits(
+            config,
+            logger,
+            force_recollect=force_recollect,
+            counterfactual_num_states=counterfactual_num_states,
         )
+        split_membership_payload: dict[str, Any] = {
+            "num_train_episodes": len(train_keys),
+            "num_val_episodes": len(val_keys),
+            "num_test_episodes": len(test_keys),
+            "train_episode_keys": [list(k) for k in train_keys],
+            "val_episode_keys": [list(k) for k in val_keys],
+            "test_episode_keys": [list(k) for k in test_keys],
+            "train_starting_state_ids": split_state_meta["train_starting_state_ids"],
+            "val_starting_state_ids": split_state_meta["val_starting_state_ids"],
+            "test_starting_state_ids": split_state_meta["test_starting_state_ids"],
+            "counterfactual_index_path": (
+                str(cf_index_path) if cf_index_path is not None else None
+            ),
+        }
+        (output_dir / "split_membership.json").write_text(
+            json.dumps(split_membership_payload, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        effective_cf_index_path = cf_index_path
+        if cf_index_path is not None:
+            cf_raw = json.loads(cf_index_path.read_text(encoding="utf-8"))
+            if isinstance(cf_raw, dict) and isinstance(cf_raw.get("samples"), list):
+                train_set = set(train_keys)
+                val_set = set(val_keys)
+                test_set = set(test_keys)
+                updated_samples = []
+                for sample in cf_raw["samples"]:
+                    s_copy = dict(sample)
+                    if "episode_key" in s_copy:
+                        rk = s_copy["episode_key"]
+                        ep_k: EpisodeKey = (str(rk[0]), str(rk[1]), int(rk[2]))
+                    else:
+                        ep_k = (
+                            str(s_copy["env_id"]),
+                            str(s_copy["run_id"]),
+                            int(s_copy["episode_id"]),
+                        )
+                    if ep_k in train_set:
+                        s_copy["split"] = "train"
+                    elif ep_k in val_set:
+                        s_copy["split"] = "val"
+                    elif ep_k in test_set:
+                        s_copy["split"] = "test"
+                    updated_samples.append(s_copy)
+                cf_3way = dict(cf_raw)
+                cf_3way["samples"] = updated_samples
+                cf_3way["train_episode_keys"] = [list(k) for k in train_keys]
+                cf_3way["val_episode_keys"] = [list(k) for k in val_keys]
+                cf_3way["test_episode_keys"] = [list(k) for k in test_keys]
+                cf_3way["train_starting_state_ids"] = split_state_meta["train_starting_state_ids"]
+                cf_3way["val_starting_state_ids"] = split_state_meta["val_starting_state_ids"]
+                cf_3way["test_starting_state_ids"] = split_state_meta["test_starting_state_ids"]
+                effective_cf_index_path = output_dir / "counterfactual_3way_index.json"
+                effective_cf_index_path.write_text(
+                    json.dumps(cf_3way, indent=2, sort_keys=True),
+                    encoding="utf-8",
+                )
         try:
             train_sampler = M3ReplaySampler(
                 store,
@@ -423,7 +656,7 @@ def run_m3_experiment(
                 horizon=config.loss.prediction_horizon,
                 split_tag="train",
                 episode_keys=train_keys,
-                counterfactual_index_path=cf_index_path,
+                counterfactual_index_path=effective_cf_index_path,
             )
             val_sampler = M3ReplaySampler(
                 store,
@@ -431,7 +664,15 @@ def run_m3_experiment(
                 horizon=config.loss.prediction_horizon,
                 split_tag="val",
                 episode_keys=val_keys,
-                counterfactual_index_path=cf_index_path,
+                counterfactual_index_path=effective_cf_index_path,
+            )
+            test_sampler = M3ReplaySampler(
+                store,
+                context_length=config.model.context_length,
+                horizon=config.loss.prediction_horizon,
+                split_tag="test",
+                episode_keys=test_keys,
+                counterfactual_index_path=effective_cf_index_path,
             )
 
             # Same anchor windows (episode_keys, anchor_steps) with context_length=16.
@@ -446,6 +687,12 @@ def run_m3_experiment(
                 context_length=16,
                 horizon=config.loss.prediction_horizon,
                 episode_keys=val_keys,
+            )
+            test_sampler_k16 = ReplaySequenceSampler(
+                store,
+                context_length=16,
+                horizon=config.loss.prediction_horizon,
+                episode_keys=test_keys,
             )
 
             base_model = _obtain_frozen_base_model(
@@ -463,9 +710,6 @@ def run_m3_experiment(
                 "tau_outcome_dedup": float(selected_tau_out),
             }
             if config.memory.calibrate_on_val:
-                sim_cands = tuple(
-                    sorted({float(config.memory.sim_floor), 0.5, 0.8})
-                )
                 cal_bridge = _build_bridge(config).to(dev)
                 cal_res = calibrate_memory_on_val(
                     base_model,
@@ -473,18 +717,26 @@ def run_m3_experiment(
                     train_sampler,
                     val_sampler,
                     key_grid_sizes=config.memory.calibration_key_grid_candidates,  # type: ignore[arg-type]
-                    sim_floors=sim_cands,
-                    tau_outcome_dedups=(config.memory.tau_outcome_dedup,),
+                    sim_floors=config.memory.calibration_sim_floor_candidates,
+                    tau_outcome_dedups=config.memory.calibration_tau_outcome_candidates,
                     capacity=config.memory.capacity,
                     value_grid_size=config.memory.value_grid_size,
                     top_m=config.memory.top_m,
                     temperature=config.memory.temperature,
                     tau_dedup=config.memory.tau_dedup,
                     tau_insert=config.memory.tau_insert,
+                    max_sources_per_record=config.memory.max_sources_per_record,
                     use_surprise=True,
                     batch_size=config.training.batch_size,
+                    calibration_train_steps=config.memory.calibration_train_steps,
+                    learning_rate=config.training.learning_rate,
+                    weight_decay=config.training.weight_decay,
+                    grad_clip_norm=config.training.grad_clip_norm,
+                    one_step_weight=config.loss.one_step_weight,
                     huber_delta=config.loss.huber_delta,
                     normalize_features=config.model.normalize_features,
+                    horizon_weights=config.loss.horizon_weights,
+                    calibration_seed=config.training.seed,
                     device=dev,
                 )
                 selected_gk = cal_res.best_key_grid_size
@@ -572,7 +824,7 @@ def run_m3_experiment(
                     device=dev,
                 )
                 no_mem_eval = no_mem_trainer.evaluate(
-                    val_sampler,
+                    test_sampler,
                     batch_size=config.training.batch_size,
                     eval_seed=eval_seed,
                     mode="normal",
@@ -619,7 +871,7 @@ def run_m3_experiment(
                     overwrite=True,
                 )
                 eval_unif = trainer_unif.evaluate(
-                    val_sampler,
+                    test_sampler,
                     batch_size=config.training.batch_size,
                     eval_seed=eval_seed,
                     mode="normal",
@@ -666,25 +918,25 @@ def run_m3_experiment(
                     overwrite=True,
                 )
                 eval_surp = trainer_surp.evaluate(
-                    val_sampler,
+                    test_sampler,
                     batch_size=config.training.batch_size,
                     eval_seed=eval_seed,
                     mode="normal",
                 )
                 eval_zeroed = trainer_surp.evaluate(
-                    val_sampler,
+                    test_sampler,
                     batch_size=config.training.batch_size,
                     eval_seed=eval_seed,
                     mode="zeroed_bridge",
                 )
                 eval_shuffled = trainer_surp.evaluate(
-                    val_sampler,
+                    test_sampler,
                     batch_size=config.training.batch_size,
                     eval_seed=eval_seed,
                     mode="retrieval_shuffled",
                 )
                 eval_mismatch = trainer_surp.evaluate(
-                    val_sampler,
+                    test_sampler,
                     batch_size=config.training.batch_size,
                     eval_seed=eval_seed,
                     mode="action_mismatch",
@@ -728,29 +980,86 @@ def run_m3_experiment(
                     overwrite=True,
                 )
                 eval_k16 = trainer_k16.evaluate(
-                    val_sampler_k16,
+                    test_sampler_k16,
                     batch_size=config.training.batch_size,
                     eval_seed=eval_seed,
                     shuffle_actions=False,
                 )
 
                 zeroed_loss = float(eval_zeroed["val_loss"])
-                raw_conds: dict[str, dict[str, float]] = {
-                    "no_memory": no_mem_eval,
-                    "zeroed_memory_bridge": eval_zeroed,
-                    "episodic_uniform_no_surprise": eval_unif,
-                    "episodic_surprise_prioritized": eval_surp,
-                    "retrieval_shuffled_control": eval_shuffled,
-                    "action_mismatch_retrieval": eval_mismatch,
-                    "m2_long_context_K16": eval_k16,
+                cond_specs: dict[
+                    str,
+                    tuple[
+                        dict[str, float],
+                        WorldModel | MemoryAugmentedWorldModel,
+                        Any,
+                        str,
+                    ],
+                ] = {
+                    "no_memory": (no_mem_eval, no_mem_model, test_sampler, "normal"),
+                    "zeroed_memory_bridge": (
+                        eval_zeroed,
+                        model_surp,
+                        test_sampler,
+                        "zeroed_bridge",
+                    ),
+                    "episodic_uniform_no_surprise": (
+                        eval_unif,
+                        model_unif,
+                        test_sampler,
+                        "normal",
+                    ),
+                    "episodic_surprise_prioritized": (
+                        eval_surp,
+                        model_surp,
+                        test_sampler,
+                        "normal",
+                    ),
+                    "retrieval_shuffled_control": (
+                        eval_shuffled,
+                        model_surp,
+                        test_sampler,
+                        "retrieval_shuffled",
+                    ),
+                    "action_mismatch_retrieval": (
+                        eval_mismatch,
+                        model_surp,
+                        test_sampler,
+                        "action_mismatch",
+                    ),
+                    "m2_long_context_K16": (
+                        eval_k16,
+                        model_k16,
+                        test_sampler_k16,
+                        "normal",
+                    ),
                 }
                 seed_conds: dict[str, dict[str, float]] = {}
-                for cond_name, metrics in raw_conds.items():
+                for cond_name, (metrics, cond_model, cond_sampler, cond_mode) in cond_specs.items():
                     enriched = {k: float(v) for k, v in metrics.items()}
-                    enriched["static_toggle_h1"] = float(metrics["val_1step_loss"])
-                    enriched["distinct_outcome_top1"] = float(
-                        metrics.get("val_retrieval_hit_rate", 0.0)
+                    toggle_res = evaluate_static_toggle_h1(
+                        cond_model,
+                        cond_sampler,
+                        action_names=action_spec.action_names,
+                        batch_size=config.training.batch_size,
+                        eval_seed=eval_seed,
+                        normalize_features=config.model.normalize_features,
+                        huber_delta=config.loss.huber_delta,
+                        mode=cond_mode,
+                        device=dev,
                     )
+                    cf_res = evaluate_counterfactual_ranking(
+                        cond_model,
+                        cond_sampler,
+                        batch_size=config.training.batch_size,
+                        eval_seed=eval_seed,
+                        normalize_features=config.model.normalize_features,
+                        huber_delta=config.loss.huber_delta,
+                        mode=cond_mode,
+                        device=dev,
+                    )
+                    enriched.update(toggle_res)
+                    enriched.update(cf_res)
                     enriched["delta_from_zeroed_bridge"] = (
                         float(metrics["val_loss"]) - zeroed_loss
                     )
@@ -766,7 +1075,7 @@ def run_m3_experiment(
                     "conditions": seed_conds,
                 }
                 (seed_dir / "seed_results.json").write_text(
-                    json.dumps(seed_payload, indent=2, sort_keys=True),
+                    json.dumps(_sanitize_json_obj(seed_payload), indent=2, sort_keys=True),
                     encoding="utf-8",
                 )
                 per_seed_results.append(seed_conds)
@@ -789,15 +1098,7 @@ def run_m3_experiment(
                 "condition_names": list(M3_ABLATION_CONDITIONS),
                 "conditions": conditions_summary,
                 "calibration": calibration_payload,
-                "split_metadata": {
-                    "num_train_episodes": len(train_keys),
-                    "num_val_episodes": len(val_keys),
-                    "train_episode_keys": [list(k) for k in train_keys],
-                    "val_episode_keys": [list(k) for k in val_keys],
-                    "counterfactual_index_path": (
-                        str(cf_index_path) if cf_index_path is not None else None
-                    ),
-                },
+                "split_metadata": split_membership_payload,
                 "per_seed": {
                     str(s): res
                     for s, res in zip(config.eval_seeds, per_seed_results, strict=True)
@@ -806,7 +1107,7 @@ def run_m3_experiment(
             }
             results_path = output_dir / "experiment_results.json"
             results_path.write_text(
-                json.dumps(results, indent=2, sort_keys=True),
+                json.dumps(_sanitize_json_obj(results), indent=2, sort_keys=True),
                 encoding="utf-8",
             )
             save_run_metadata(
