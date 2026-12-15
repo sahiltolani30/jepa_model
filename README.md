@@ -6,8 +6,9 @@ Research prototype for action-conditioned visual world modeling and planning.
 
 - **M0 — Repository and environment contracts**: Implemented (`AgentObservation`, `PrivilegedDiagnostics`, `EnvStep`, `ActionSpaceSpec`, normalized Gymnasium adapter, `DeterministicToyEnv`, seeding/config/logging utilities, random-action rollout collector, sharded compressed transition storage with `(env_id, run_id, episode_id)` isolation and masked window sampling).
 - **M1 — MiniGrid pixel-only adapter**: Implemented (`MiniGridPixelAdapter` using `render_mode="rgb_array"`, runtime `action_space` mapping, optional external `goal` flag, pre-reset frame capture across same-step autoresets, and privileged-state isolation).
-
-> Note: JEPA encoders/predictors, reward/value heads, MPC planners, object slots, LLMs, and drone control are intentionally **not** implemented in M0/M1.
+- **M2 — Action-conditioned latent world model**: Implemented (`PixelEncoder`, `TemporalContextModule`, `ActionEncoder`, `ActionConditionedPredictor`, `WorldModel` with stop-gradient EMA target encoder, `M2SequenceBatch`, `ReplaySequenceSampler`, `M2Trainer`, atomic checkpointing, VICReg/collapse diagnostics, and controlled MiniGrid counterfactual dataset + evaluation reports).
+- **M3 (Phase A) — Episodic memory augmentation**: Implemented (`EpisodicMemoryStore`, `MemoryRetriever` with `k0_only` retrieval and strict R1–R6 causal/split/sibling/clone guards, CPU/MPS-safe `safe_masked_softmax`, `SurpriseScorer`, `MemoryConditionedBridge`, `MemoryAugmentedWorldModel` in frozen Mode 1, `M3SequenceBatch`, `M3ReplaySampler`, `M3Trainer`, and 7-condition `m3_experiment` runner).
+- **M4–M8 (Planned)**: Reward/termination/value heads & MPC planner (`M4`), CEM & ensemble uncertainty (`M5`), mechanics discovery (`M6`), Crafter transfer (`M7`), Atari & continuous drone stretch goals (`M8`).
 
 ## Documentation Index
 
