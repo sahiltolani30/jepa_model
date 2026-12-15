@@ -1,0 +1,49 @@
+experiment_name: m2_minigrid_doorkey
+milestone: M2
+seed: 42  # PROVISIONAL
+
+env:
+  backend: minigrid
+  env_id: MiniGrid-DoorKey-5x5-v0
+  max_steps: 100
+  include_goal: false
+  collect_diagnostics: false
+  action_repeat: 1
+
+model:
+  channels: [32, 64, 128, 128]  # PROVISIONAL
+  latent_dim: 128  # PROVISIONAL
+  predictor_hidden_dim: 128  # PROVISIONAL
+  action_embed_dim: 64  # PROVISIONAL
+  context_length: 4  # PROVISIONAL
+  include_goal: false
+  action_agnostic: false
+  normalize_features: true  # PROVISIONAL
+  target_grid_size: null  # PROVISIONAL
+
+loss:
+  prediction_horizon: 4  # PROVISIONAL
+  horizon_weights: null  # PROVISIONAL (defaults to normalized 1/k)
+  huber_delta: 1.0  # PROVISIONAL
+  one_step_weight: 0.5  # PROVISIONAL
+  lambda_var: 0.05  # PROVISIONAL
+  lambda_cov: 0.01  # PROVISIONAL
+  variance_gamma: 1.0  # PROVISIONAL
+
+training:
+  batch_size: 32  # PROVISIONAL
+  learning_rate: 0.0003  # PROVISIONAL
+  weight_decay: 0.0001  # PROVISIONAL
+  ema_decay: 0.996  # PROVISIONAL
+  optimizer: adamw  # PROVISIONAL
+  grad_clip_norm: 1.0  # PROVISIONAL
+  num_steps: 100  # PROVISIONAL
+  val_every: 20  # PROVISIONAL
+  checkpoint_every: 50  # PROVISIONAL
+  val_fraction: 0.2  # PROVISIONAL
+  seed: 42  # PROVISIONAL
+  device: cpu
+  replay_dir: runs/m2_minigrid/replay
+  output_dir: runs/m2_minigrid
+  collect_episodes: 16  # PROVISIONAL
+  preprocessing_version: rgb_float01_v1  # PROVISIONAL
