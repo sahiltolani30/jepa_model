@@ -302,8 +302,14 @@ def test_outcome_similarity_and_conflicting_outcome_preservation() -> None:
     )
     assert len(store) == 2
     rec0 = store.get_record(0)
-    assert rec0.hit_count == 1
-    assert rec0.last_used_step == 5
+    assert rec0.hit_count == 0
+    assert rec0.merge_count == 1
+    assert rec0.last_merged_step == 3
+    assert rec0.last_used_step == 3
+    assert rec0.source_transitions == (
+        (("MiniGrid-DoorKey-5x5-v0", "r0", 0), 0),
+        (("MiniGrid-DoorKey-5x5-v0", "r0", 2), 0),
+    )
     assert math.isclose(rec0.surprise, 2.5, abs_tol=1e-6)
     assert math.isclose(rec0.pred_error, 0.4, abs_tol=1e-6)
     assert math.isclose(rec0.salience, 0.1, abs_tol=1e-6)
@@ -786,7 +792,7 @@ def test_retriever_r1_scoring_action_blend_and_deterministic_tie_break() -> None
         force_insert=True,
     )
 
-    retriever_tie = MemoryRetriever(store, top_m=1, require_exact_action=True)
+    retriever_tie = MemoryRetriever(store, top_m=1, require_exact_action=True, w_rec=0.0)
     meta = MemoryQueryMetadata(
         env_ids=("E",),
         split_tag="train",

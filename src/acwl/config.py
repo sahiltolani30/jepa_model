@@ -449,6 +449,7 @@ class M3MemoryConfig:
     tau_insert: float = 0.0
     diversity_fraction: float = 0.25
     eviction_weights: tuple[float, float, float, float] = (1.0, 0.25, 0.5, 0.2)
+    max_sources_per_record: int = 16
     allow_online_records: bool = False
 
     # MemoryRetriever
@@ -477,9 +478,12 @@ class M3MemoryConfig:
     init_alpha_mem: float = 0.0
     freeze_base_model: bool = True
 
-    # Validation-only calibration (M3.3)
+    # Validation-only calibration (M3.3 / R2)
     calibrate_on_val: bool = True
     calibration_key_grid_candidates: tuple[int, ...] = (2, 4)
+    calibration_sim_floor_candidates: tuple[float, ...] = (0.0, 0.5, 0.75)
+    calibration_tau_outcome_candidates: tuple[float, ...] = (0.90, 0.95, 0.99)
+    calibration_train_steps: int = 25
     calibration_sim_quantile: float = 0.90
     calibration_outcome_quantile: float = 0.90
 
@@ -560,7 +564,7 @@ class M3MemoryConfig:
             self.surprise_ema_decay,
             "memory.surprise_ema_decay",
             min_value=0.0,
-            max_value=1.0,
+            exclusive_max=1.0,
         )
         _require_finite_float(
             self.surprise_clip_z, "memory.surprise_clip_z", exclusive_min=0.0
@@ -610,6 +614,39 @@ class M3MemoryConfig:
         object.__setattr__(
             self, "calibration_key_grid_candidates", tuple(validated_cands)
         )
+        _require_exact_int(
+            self.max_sources_per_record, "memory.max_sources_per_record", min_value=1
+        )
+        _require_exact_int(
+            self.calibration_train_steps, "memory.calibration_train_steps", min_value=1
+        )
+        if isinstance(
+            self.calibration_sim_floor_candidates, (str, bytes, dict)
+        ) or not isinstance(self.calibration_sim_floor_candidates, Sequence):
+            raise TypeError("memory.calibration_sim_floor_candidates must be a sequence")
+        if not self.calibration_sim_floor_candidates:
+            raise ValueError("memory.calibration_sim_floor_candidates must be non-empty")
+        sim_cands = tuple(
+            _require_finite_float(
+                v, f"memory.calibration_sim_floor_candidates[{idx}]", min_value=-1.0, max_value=1.0
+            )
+            for idx, v in enumerate(self.calibration_sim_floor_candidates)
+        )
+        object.__setattr__(self, "calibration_sim_floor_candidates", sim_cands)
+
+        if isinstance(
+            self.calibration_tau_outcome_candidates, (str, bytes, dict)
+        ) or not isinstance(self.calibration_tau_outcome_candidates, Sequence):
+            raise TypeError("memory.calibration_tau_outcome_candidates must be a sequence")
+        if not self.calibration_tau_outcome_candidates:
+            raise ValueError("memory.calibration_tau_outcome_candidates must be non-empty")
+        tau_cands = tuple(
+            _require_finite_float(
+                v, f"memory.calibration_tau_outcome_candidates[{idx}]", min_value=-1.0, max_value=1.0
+            )
+            for idx, v in enumerate(self.calibration_tau_outcome_candidates)
+        )
+        object.__setattr__(self, "calibration_tau_outcome_candidates", tau_cands)
         _require_finite_float(
             self.calibration_sim_quantile,
             "memory.calibration_sim_quantile",
@@ -637,6 +674,7 @@ class M3ExperimentConfig:
     memory: M3MemoryConfig = field(default_factory=M3MemoryConfig)
     m2_checkpoint_path: str | None = None
     counterfactual_index_path: str | None = None
+    test_fraction: float = 0.2
     eval_seeds: tuple[int, ...] = (42, 43, 44)
 
     def __post_init__(self) -> None:
@@ -670,6 +708,16 @@ class M3ExperimentConfig:
         if self.counterfactual_index_path is not None:
             _require_exact_str(
                 self.counterfactual_index_path, "counterfactual_index_path"
+            )
+        _require_finite_float(
+            self.test_fraction,
+            "test_fraction",
+            exclusive_min=0.0,
+            exclusive_max=1.0,
+        )
+        if self.training.val_fraction + self.test_fraction >= 1.0:
+            raise ValueError(
+                f"training.val_fraction ({self.training.val_fraction}) + test_fraction ({self.test_fraction}) must be < 1.0"
             )
         if isinstance(self.eval_seeds, (str, bytes, dict)) or not isinstance(
             self.eval_seeds, Sequence
@@ -715,6 +763,7 @@ def load_m3_config(path: str | Path) -> M3ExperimentConfig:
         "memory",
         "m2_checkpoint_path",
         "counterfactual_index_path",
+        "test_fraction",
         "eval_seeds",
     }
     unknown = set(raw.keys()) - allowed_top_keys
@@ -772,6 +821,8 @@ def load_m3_config(path: str | Path) -> M3ExperimentConfig:
         kwargs["m2_checkpoint_path"] = raw["m2_checkpoint_path"]
     if "counterfactual_index_path" in raw:
         kwargs["counterfactual_index_path"] = raw["counterfactual_index_path"]
+    if "test_fraction" in raw:
+        kwargs["test_fraction"] = raw["test_fraction"]
     if "eval_seeds" in raw:
         kwargs["eval_seeds"] = raw["eval_seeds"]
 

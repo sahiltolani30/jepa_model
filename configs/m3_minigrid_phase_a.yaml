@@ -3,6 +3,7 @@ milestone: M3
 seed: 42
 m2_checkpoint_path: null
 counterfactual_index_path: null
+test_fraction: 0.2
 eval_seeds: [42, 43, 44]
 
 env:
@@ -60,6 +61,7 @@ memory:
   tau_insert: 0.0
   diversity_fraction: 0.25
   eviction_weights: [1.0, 0.25, 0.5, 0.2]
+  max_sources_per_record: 16
   allow_online_records: false
   top_m: 4
   sim_floor: 0.0
@@ -83,5 +85,8 @@ memory:
   freeze_base_model: true
   calibrate_on_val: true
   calibration_key_grid_candidates: [2, 4]
+  calibration_sim_floor_candidates: [0.0, 0.5, 0.75]
+  calibration_tau_outcome_candidates: [0.90, 0.95, 0.99]
+  calibration_train_steps: 25
   calibration_sim_quantile: 0.90
   calibration_outcome_quantile: 0.90

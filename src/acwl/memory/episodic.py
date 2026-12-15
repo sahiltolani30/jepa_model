@@ -25,7 +25,7 @@ from acwl.memory.ops import (
     validate_optional_non_empty_str,
 )
 
-_STORE_VERSION = 1
+_STORE_VERSION = 2
 _ALLOWED_STORE_SPLITS = ("train", "online")
 
 
@@ -108,7 +108,15 @@ class EpisodicMemoryRecord:
     salience: float
     encoder_step: int
     hit_count: int = 0
+    merge_count: int = 0
     last_used_step: int = 0
+    last_inserted_step: int = 0
+    last_merged_step: int = 0
+    last_retrieved_step: int = 0
+    source_transitions: tuple[tuple[EpisodeKey, int], ...] = ()
+    source_starting_state_ids: tuple[str | None, ...] = ()
+    source_obs_frame_ids: tuple[str, ...] = ()
+    source_next_obs_frame_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(
@@ -180,9 +188,65 @@ class EpisodicMemoryRecord:
         )
         object.__setattr__(
             self,
+            "merge_count",
+            validate_int(self.merge_count, "merge_count", min_value=0),
+        )
+        object.__setattr__(
+            self,
             "last_used_step",
             validate_int(self.last_used_step, "last_used_step", min_value=0),
         )
+        object.__setattr__(
+            self,
+            "last_inserted_step",
+            validate_int(self.last_inserted_step, "last_inserted_step", min_value=0),
+        )
+        object.__setattr__(
+            self,
+            "last_merged_step",
+            validate_int(self.last_merged_step, "last_merged_step", min_value=0),
+        )
+        object.__setattr__(
+            self,
+            "last_retrieved_step",
+            validate_int(self.last_retrieved_step, "last_retrieved_step", min_value=0),
+        )
+        if not isinstance(self.source_transitions, tuple):
+            object.__setattr__(self, "source_transitions", tuple(self.source_transitions))
+        if not isinstance(self.source_starting_state_ids, tuple):
+            object.__setattr__(
+                self, "source_starting_state_ids", tuple(self.source_starting_state_ids)
+            )
+        if not isinstance(self.source_obs_frame_ids, tuple):
+            object.__setattr__(
+                self, "source_obs_frame_ids", tuple(self.source_obs_frame_ids)
+            )
+        if not isinstance(self.source_next_obs_frame_ids, tuple):
+            object.__setattr__(
+                self, "source_next_obs_frame_ids", tuple(self.source_next_obs_frame_ids)
+            )
+        if len(self.source_transitions) == 0:
+            object.__setattr__(
+                self, "source_transitions", ((ep_key, self.step_id),)
+            )
+            object.__setattr__(
+                self, "source_starting_state_ids", (self.starting_state_id,)
+            )
+            object.__setattr__(
+                self, "source_obs_frame_ids", (self.obs_frame_id,)
+            )
+            object.__setattr__(
+                self, "source_next_obs_frame_ids", (self.next_obs_frame_id,)
+            )
+        n_src = len(self.source_transitions)
+        if (
+            len(self.source_starting_state_ids) != n_src
+            or len(self.source_obs_frame_ids) != n_src
+            or len(self.source_next_obs_frame_ids) != n_src
+        ):
+            raise ValueError(
+                "All source_* provenance tuples must have equal length matching source_transitions"
+            )
 
         for name, tensor, expected_ndim in (
             ("state_key", self.state_key, 1),
@@ -270,7 +334,15 @@ class EpisodicMemoryRecord:
             and self.salience == other.salience
             and self.encoder_step == other.encoder_step
             and self.hit_count == other.hit_count
+            and self.merge_count == other.merge_count
             and self.last_used_step == other.last_used_step
+            and self.last_inserted_step == other.last_inserted_step
+            and self.last_merged_step == other.last_merged_step
+            and self.last_retrieved_step == other.last_retrieved_step
+            and self.source_transitions == other.source_transitions
+            and self.source_starting_state_ids == other.source_starting_state_ids
+            and self.source_obs_frame_ids == other.source_obs_frame_ids
+            and self.source_next_obs_frame_ids == other.source_next_obs_frame_ids
             and self.state_key.device == other.state_key.device
             and self.outcome_delta_compact.device == other.outcome_delta_compact.device
             and self.outcome_delta_key.device == other.outcome_delta_key.device
@@ -361,6 +433,7 @@ class EpisodicMemoryStore:
         tau_insert: float = 0.0,
         diversity_fraction: float = 0.25,
         eviction_weights: tuple[float, float, float, float] = (1.0, 0.25, 0.5, 0.2),
+        max_sources_per_record: int = 16,
         seed: int = 0,
         device: torch.device | str = "cpu",
     ) -> None:
@@ -397,6 +470,9 @@ class EpisodicMemoryStore:
         )
         self.eviction_weights: tuple[float, float, float, float] = (
             _validate_eviction_weights(eviction_weights)
+        )
+        self.max_sources_per_record: int = validate_int(
+            max_sources_per_record, "max_sources_per_record", min_value=1
         )
         self.seed: int = validate_int(seed, "seed")
         self.device: torch.device = canonical_device(device)
@@ -452,6 +528,40 @@ class EpisodicMemoryStore:
         self._next_obs_frame_codes = torch.full(
             (self.capacity,), -1, dtype=torch.int64, device=self.device
         )
+        # Multi-source bounded provenance intern-code mirrors on self.device (R1).
+        self._source_episode_codes = torch.full(
+            (self.capacity, self.max_sources_per_record),
+            -1,
+            dtype=torch.int64,
+            device=self.device,
+        )
+        self._source_step_ids = torch.full(
+            (self.capacity, self.max_sources_per_record),
+            -1,
+            dtype=torch.int64,
+            device=self.device,
+        )
+        self._source_start_state_codes = torch.full(
+            (self.capacity, self.max_sources_per_record),
+            -1,
+            dtype=torch.int64,
+            device=self.device,
+        )
+        self._source_obs_frame_codes = torch.full(
+            (self.capacity, self.max_sources_per_record),
+            -1,
+            dtype=torch.int64,
+            device=self.device,
+        )
+        self._source_next_obs_frame_codes = torch.full(
+            (self.capacity, self.max_sources_per_record),
+            -1,
+            dtype=torch.int64,
+            device=self.device,
+        )
+        self._source_counts = torch.zeros(
+            (self.capacity,), dtype=torch.int64, device=self.device
+        )
 
         # Canonical CPU buffers (V3_2 R3: outcome_delta_keys ALWAYS on CPU).
         self._state_keys_cpu = torch.zeros(
@@ -475,7 +585,19 @@ class EpisodicMemoryStore:
         self._hit_count_cpu = torch.zeros(
             (self.capacity,), dtype=torch.int64, device="cpu"
         )
+        self._merge_count_cpu = torch.zeros(
+            (self.capacity,), dtype=torch.int64, device="cpu"
+        )
         self._last_used_step_cpu = torch.zeros(
+            (self.capacity,), dtype=torch.int64, device="cpu"
+        )
+        self._last_inserted_step_cpu = torch.zeros(
+            (self.capacity,), dtype=torch.int64, device="cpu"
+        )
+        self._last_merged_step_cpu = torch.zeros(
+            (self.capacity,), dtype=torch.int64, device="cpu"
+        )
+        self._last_retrieved_step_cpu = torch.zeros(
             (self.capacity,), dtype=torch.int64, device="cpu"
         )
         self._rewards_cpu = torch.zeros(
@@ -503,6 +625,12 @@ class EpisodicMemoryStore:
         self._starting_state_ids: list[str | None] = []
         self._obs_frame_ids: list[str] = []
         self._next_obs_frame_ids: list[str] = []
+
+        # Bounded per-record multi-source provenance (R1).
+        self._slot_source_transitions: list[list[tuple[EpisodeKey, int]]] = []
+        self._slot_source_starting_state_ids: list[list[str | None]] = []
+        self._slot_source_obs_frame_ids: list[list[str]] = []
+        self._slot_source_next_obs_frame_ids: list[list[str]] = []
 
         self._seen_transitions: dict[tuple[EpisodeKey, int], int] = {}
 
@@ -533,6 +661,12 @@ class EpisodicMemoryStore:
         self._start_state_codes = self._start_state_codes.to(target)
         self._obs_frame_codes = self._obs_frame_codes.to(target)
         self._next_obs_frame_codes = self._next_obs_frame_codes.to(target)
+        self._source_episode_codes = self._source_episode_codes.to(target)
+        self._source_step_ids = self._source_step_ids.to(target)
+        self._source_start_state_codes = self._source_start_state_codes.to(target)
+        self._source_obs_frame_codes = self._source_obs_frame_codes.to(target)
+        self._source_next_obs_frame_codes = self._source_next_obs_frame_codes.to(target)
+        self._source_counts = self._source_counts.to(target)
         return self
 
     def state_keys_view(self) -> torch.Tensor:
@@ -588,6 +722,22 @@ class EpisodicMemoryStore:
     def hit_count(self) -> torch.Tensor:
         return self._hit_count_cpu[: self._size]
 
+    @property
+    def merge_count(self) -> torch.Tensor:
+        return self._merge_count_cpu[: self._size]
+
+    @property
+    def last_inserted_step(self) -> torch.Tensor:
+        return self._last_inserted_step_cpu[: self._size]
+
+    @property
+    def last_merged_step(self) -> torch.Tensor:
+        return self._last_merged_step_cpu[: self._size]
+
+    @property
+    def last_retrieved_step(self) -> torch.Tensor:
+        return self._last_retrieved_step_cpu[: self._size]
+
     def step_ids_view(self) -> torch.Tensor:
         return self._step_ids[: self._size]
 
@@ -613,6 +763,24 @@ class EpisodicMemoryStore:
             self._start_state_codes[:n],
             self._obs_frame_codes[:n],
             self._next_obs_frame_codes[:n],
+        )
+
+    def source_provenance_codes_view(
+        self,
+    ) -> tuple[
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+        torch.Tensor,
+    ]:
+        n = self._size
+        return (
+            self._source_episode_codes[:n],
+            self._source_step_ids[:n],
+            self._source_start_state_codes[:n],
+            self._source_obs_frame_codes[:n],
+            self._source_next_obs_frame_codes[:n],
         )
 
     def lookup_env_code(self, env_id: str) -> int:
@@ -683,7 +851,11 @@ class EpisodicMemoryStore:
         salience: float,
         encoder_step: int,
         hit_count: int,
+        merge_count: int,
         last_used_step: int,
+        last_inserted_step: int,
+        last_merged_step: int,
+        last_retrieved_step: int,
         is_append: bool,
     ) -> None:
         self._state_keys_cpu[slot].copy_(sk_cpu)
@@ -693,7 +865,11 @@ class EpisodicMemoryStore:
         self._step_ids_cpu[slot] = step_id
         self._encoder_step_cpu[slot] = encoder_step
         self._hit_count_cpu[slot] = hit_count
+        self._merge_count_cpu[slot] = merge_count
         self._last_used_step_cpu[slot] = last_used_step
+        self._last_inserted_step_cpu[slot] = last_inserted_step
+        self._last_merged_step_cpu[slot] = last_merged_step
+        self._last_retrieved_step_cpu[slot] = last_retrieved_step
         self._rewards_cpu[slot] = reward
         self._pred_error_cpu[slot] = pred_error
         self._surprise_cpu[slot] = surprise
@@ -727,6 +903,23 @@ class EpisodicMemoryStore:
         self._obs_frame_codes[slot] = obs_code
         self._next_obs_frame_codes[slot] = next_obs_code
 
+        self._source_episode_codes[slot].fill_(-1)
+        self._source_step_ids[slot].fill_(-1)
+        self._source_start_state_codes[slot].fill_(-1)
+        self._source_obs_frame_codes[slot].fill_(-1)
+        self._source_next_obs_frame_codes[slot].fill_(-1)
+        self._source_episode_codes[slot, 0] = ep_code
+        self._source_step_ids[slot, 0] = step_id
+        self._source_start_state_codes[slot, 0] = start_code
+        self._source_obs_frame_codes[slot, 0] = obs_code
+        self._source_next_obs_frame_codes[slot, 0] = next_obs_code
+        self._source_counts[slot] = 1
+
+        src_trans = [(episode_key, step_id)]
+        src_starts = [starting_state_id]
+        src_obs = [obs_frame_id]
+        src_next_obs = [next_obs_frame_id]
+
         if is_append:
             self._env_ids.append(env_id)
             self._split_tags.append(split_tag)
@@ -734,6 +927,10 @@ class EpisodicMemoryStore:
             self._starting_state_ids.append(starting_state_id)
             self._obs_frame_ids.append(obs_frame_id)
             self._next_obs_frame_ids.append(next_obs_frame_id)
+            self._slot_source_transitions.append(src_trans)
+            self._slot_source_starting_state_ids.append(src_starts)
+            self._slot_source_obs_frame_ids.append(src_obs)
+            self._slot_source_next_obs_frame_ids.append(src_next_obs)
         else:
             self._env_ids[slot] = env_id
             self._split_tags[slot] = split_tag
@@ -741,6 +938,47 @@ class EpisodicMemoryStore:
             self._starting_state_ids[slot] = starting_state_id
             self._obs_frame_ids[slot] = obs_frame_id
             self._next_obs_frame_ids[slot] = next_obs_frame_id
+            self._slot_source_transitions[slot] = src_trans
+            self._slot_source_starting_state_ids[slot] = src_starts
+            self._slot_source_obs_frame_ids[slot] = src_obs
+            self._slot_source_next_obs_frame_ids[slot] = src_next_obs
+
+    def _append_source_provenance(
+        self,
+        slot: int,
+        *,
+        episode_key: EpisodeKey,
+        step_id: int,
+        starting_state_id: str | None,
+        obs_frame_id: str,
+        next_obs_frame_id: str,
+    ) -> None:
+        """Append a contributing source identity to an existing canonical slot (R1)."""
+        src_pos = len(self._slot_source_transitions[slot])
+        if src_pos >= self.max_sources_per_record:
+            raise RuntimeError(
+                f"Provenance capacity ({self.max_sources_per_record}) exhausted for slot {slot}"
+            )
+        ep_code = self._episode_intern.get_or_add(episode_key)
+        start_code = (
+            -1
+            if starting_state_id is None
+            else self._start_state_intern.get_or_add(starting_state_id)
+        )
+        obs_code = self._frame_intern.get_or_add(obs_frame_id)
+        next_obs_code = self._frame_intern.get_or_add(next_obs_frame_id)
+
+        self._source_episode_codes[slot, src_pos] = ep_code
+        self._source_step_ids[slot, src_pos] = step_id
+        self._source_start_state_codes[slot, src_pos] = start_code
+        self._source_obs_frame_codes[slot, src_pos] = obs_code
+        self._source_next_obs_frame_codes[slot, src_pos] = next_obs_code
+        self._source_counts[slot] = src_pos + 1
+
+        self._slot_source_transitions[slot].append((episode_key, step_id))
+        self._slot_source_starting_state_ids[slot].append(starting_state_id)
+        self._slot_source_obs_frame_ids[slot].append(obs_frame_id)
+        self._slot_source_next_obs_frame_ids[slot].append(next_obs_frame_id)
 
     @torch.no_grad()
     def add(
@@ -764,10 +1002,14 @@ class EpisodicMemoryStore:
         surprise: float,
         salience: float,
         encoder_step: int,
-        current_step: int = 0,
+        current_step: int | None = None,
         force_insert: bool = False,
     ) -> Literal["inserted", "merged", "skipped_low_priority"]:
-        """Insert, merge, or priority-filter a single transition under R2 and R6 rules."""
+        """Insert, merge, or priority-filter a single transition under R1/R4/R5/R6 rules.
+
+        Note: ``current_step`` is deprecated and ignored in favor of the store's
+        monotonic ``logical_clock`` (validated only if provided).
+        """
         env_val = validate_non_empty_str(env_id, "env_id")
         if not isinstance(split_tag, str):
             raise TypeError(
@@ -817,7 +1059,8 @@ class EpisodicMemoryStore:
         surp_val = validate_finite_float(surprise, "surprise")
         sal_val = validate_finite_float(salience, "salience", min_value=0.0)
         enc_step = validate_int(encoder_step, "encoder_step", min_value=0)
-        cur_step = validate_int(current_step, "current_step", min_value=0)
+        if current_step is not None:
+            validate_int(current_step, "current_step", min_value=0)
         if not isinstance(force_insert, bool):
             raise TypeError(
                 f"force_insert must be a bool, got {type(force_insert).__name__}"
@@ -873,14 +1116,14 @@ class EpisodicMemoryStore:
             flat_delta / d_norm if d_norm > 1e-6 else torch.zeros_like(flat_delta)
         )
 
-        # Step 1: Duplicate (episode_key, step_id) rejection.
+        # Step 1: Duplicate (episode_key, step_id) rejection (always enforced, even with force_insert=True).
         if (ep_key, step_val) in self._seen_transitions:
             raise ValueError(
                 f"Transition (episode_key={ep_key}, step_id={step_val}) already exists in store"
             )
-        c_clk = max(self.logical_clock, cur_step)
+        c_clk = self.logical_clock + 1
 
-        # Step 2: Candidate group & duplicate merging.
+        # Step 2: Candidate group & duplicate merging (skipped when force_insert=True under R4).
         cur_size = self._size
         cand_indices = [
             idx
@@ -894,7 +1137,7 @@ class EpisodicMemoryStore:
         ]
 
         has_conflicting_outcome = False
-        if cand_indices:
+        if (not force_insert) and cand_indices:
             idx_tensor = torch.tensor(cand_indices, dtype=torch.long, device="cpu")
             s_state = torch.clamp(
                 torch.matmul(self._state_keys_cpu[idx_tensor], sk_cpu), -1.0, 1.0
@@ -904,7 +1147,15 @@ class EpisodicMemoryStore:
             )
             state_match = s_state >= self.tau_dedup
             outcome_match = s_outcome >= self.tau_outcome_dedup
-            merge_mask = state_match & outcome_match
+            has_cap_mask = torch.tensor(
+                [
+                    len(self._slot_source_transitions[idx]) < self.max_sources_per_record
+                    for idx in cand_indices
+                ],
+                dtype=torch.bool,
+                device="cpu",
+            )
+            merge_mask = state_match & outcome_match & has_cap_mask
             has_conflicting_outcome = bool((state_match & (~outcome_match)).any().item())
 
             if bool(merge_mask.any().item()):
@@ -916,12 +1167,20 @@ class EpisodicMemoryStore:
                 )
                 i_star = cand_indices[best_pos]
 
-                self._hit_count_cpu[i_star] = int(self._hit_count_cpu[i_star].item()) + 1
-                new_last_used = max(
-                    int(self._last_used_step_cpu[i_star].item()), cur_step
+                self._append_source_provenance(
+                    i_star,
+                    episode_key=ep_key,
+                    step_id=step_val,
+                    starting_state_id=start_val,
+                    obs_frame_id=obs_id,
+                    next_obs_frame_id=next_obs_id,
                 )
-                self._last_used_step_cpu[i_star] = new_last_used
-                self._last_used_step[i_star] = new_last_used
+                self._seen_transitions[(ep_key, step_val)] = i_star
+
+                self._merge_count_cpu[i_star] = int(self._merge_count_cpu[i_star].item()) + 1
+                self._last_merged_step_cpu[i_star] = c_clk
+                self._last_used_step_cpu[i_star] = c_clk
+                self._last_used_step[i_star] = c_clk
 
                 new_surp = max(float(self._surprise_cpu[i_star].item()), surp_val)
                 self._surprise_cpu[i_star] = new_surp
@@ -974,7 +1233,11 @@ class EpisodicMemoryStore:
                 salience=sal_val,
                 encoder_step=enc_step,
                 hit_count=0,
-                last_used_step=cur_step,
+                merge_count=0,
+                last_used_step=c_clk,
+                last_inserted_step=c_clk,
+                last_merged_step=0,
+                last_retrieved_step=0,
                 is_append=True,
             )
             self._size = cur_size + 1
@@ -985,8 +1248,7 @@ class EpisodicMemoryStore:
         # Store at capacity: compute priorities & within-group redundancy.
         last_used_list = self._last_used_step_cpu[:cur_size].tolist()
         raw_ages = [max(0, c_clk - int(lu)) for lu in last_used_list]
-        raw_age_in = max(0, c_clk - cur_step)
-        max_age = max(1, max(raw_ages, default=0), raw_age_in)
+        max_age = max(1, max(raw_ages, default=0))
 
         prios: list[float] = []
         for idx in range(cur_size):
@@ -1004,7 +1266,7 @@ class EpisodicMemoryStore:
         prio_in = self._compute_priority(
             surprise=surp_val,
             hit_count=0,
-            last_used_step=cur_step,
+            last_used_step=c_clk,
             reward=rew_val,
             terminated=terminated,
             c_clk=c_clk,
@@ -1055,9 +1317,8 @@ class EpisodicMemoryStore:
         if (not force_insert) and prio_in <= prios[i_victim]:
             return "skipped_low_priority"
 
-        old_ep = self._episode_keys[i_victim]
-        old_step = int(self._step_ids_cpu[i_victim].item())
-        self._seen_transitions.pop((old_ep, old_step), None)
+        for old_ep, old_step in self._slot_source_transitions[i_victim]:
+            self._seen_transitions.pop((old_ep, old_step), None)
 
         self._write_slot(
             i_victim,
@@ -1081,7 +1342,11 @@ class EpisodicMemoryStore:
             salience=sal_val,
             encoder_step=enc_step,
             hit_count=0,
-            last_used_step=cur_step,
+            merge_count=0,
+            last_used_step=c_clk,
+            last_inserted_step=c_clk,
+            last_merged_step=0,
+            last_retrieved_step=0,
             is_append=False,
         )
         self._seen_transitions[(ep_key, step_val)] = i_victim
@@ -1093,15 +1358,16 @@ class EpisodicMemoryStore:
         self,
         indices: torch.Tensor,
         *,
-        current_step: int,
+        current_step: int | None = None,
         allow_online_hit_updates: bool = False,
     ) -> None:
-        """Increment hit counters and update ``last_used_step`` for retrieved valid slots."""
+        """Increment retrieval ``hit_count`` (at most 1 per unique slot per batch) and advance ``logical_clock``."""
         if not isinstance(indices, torch.Tensor):
             raise TypeError(
                 f"indices must be a torch.Tensor, got {type(indices).__name__}"
             )
-        cur_step = validate_int(current_step, "current_step", min_value=0)
+        if current_step is not None:
+            validate_int(current_step, "current_step", min_value=0)
         if not isinstance(allow_online_hit_updates, bool):
             raise TypeError(
                 f"allow_online_hit_updates must be a bool, got {type(allow_online_hit_updates).__name__}"
@@ -1128,12 +1394,12 @@ class EpisodicMemoryStore:
         if not valid_unique:
             return
 
-        c_clk = max(self.logical_clock, cur_step)
+        c_clk = self.logical_clock + 1
         for idx in valid_unique:
             self._hit_count_cpu[idx] = int(self._hit_count_cpu[idx].item()) + 1
-            new_lu = max(int(self._last_used_step_cpu[idx].item()), cur_step)
-            self._last_used_step_cpu[idx] = new_lu
-            self._last_used_step[idx] = new_lu
+            self._last_retrieved_step_cpu[idx] = c_clk
+            self._last_used_step_cpu[idx] = c_clk
+            self._last_used_step[idx] = c_clk
         self.logical_clock = c_clk
 
     @torch.no_grad()
@@ -1178,8 +1444,18 @@ class EpisodicMemoryStore:
             self._step_ids_cpu[:new_size].copy_(self._step_ids_cpu[keep_cpu])
             self._encoder_step_cpu[:new_size].copy_(self._encoder_step_cpu[keep_cpu])
             self._hit_count_cpu[:new_size].copy_(self._hit_count_cpu[keep_cpu])
+            self._merge_count_cpu[:new_size].copy_(self._merge_count_cpu[keep_cpu])
             self._last_used_step_cpu[:new_size].copy_(
                 self._last_used_step_cpu[keep_cpu]
+            )
+            self._last_inserted_step_cpu[:new_size].copy_(
+                self._last_inserted_step_cpu[keep_cpu]
+            )
+            self._last_merged_step_cpu[:new_size].copy_(
+                self._last_merged_step_cpu[keep_cpu]
+            )
+            self._last_retrieved_step_cpu[:new_size].copy_(
+                self._last_retrieved_step_cpu[keep_cpu]
             )
             self._rewards_cpu[:new_size].copy_(self._rewards_cpu[keep_cpu])
             self._pred_error_cpu[:new_size].copy_(self._pred_error_cpu[keep_cpu])
@@ -1187,6 +1463,28 @@ class EpisodicMemoryStore:
             self._salience_cpu[:new_size].copy_(self._salience_cpu[keep_cpu])
             self._terminated_cpu[:new_size].copy_(self._terminated_cpu[keep_cpu])
             self._truncated_cpu[:new_size].copy_(self._truncated_cpu[keep_cpu])
+            self._source_episode_codes[:new_size].copy_(
+                self._source_episode_codes[keep_dev]
+            )
+            self._source_step_ids[:new_size].copy_(self._source_step_ids[keep_dev])
+            self._source_start_state_codes[:new_size].copy_(
+                self._source_start_state_codes[keep_dev]
+            )
+            self._source_obs_frame_codes[:new_size].copy_(
+                self._source_obs_frame_codes[keep_dev]
+            )
+            self._source_next_obs_frame_codes[:new_size].copy_(
+                self._source_next_obs_frame_codes[keep_dev]
+            )
+            self._source_counts[:new_size].copy_(self._source_counts[keep_dev])
+
+        if new_size < self.capacity:
+            self._source_episode_codes[new_size:].fill_(-1)
+            self._source_step_ids[new_size:].fill_(-1)
+            self._source_start_state_codes[new_size:].fill_(-1)
+            self._source_obs_frame_codes[new_size:].fill_(-1)
+            self._source_next_obs_frame_codes[new_size:].fill_(-1)
+            self._source_counts[new_size:].zero_()
 
         self._env_ids = [self._env_ids[i] for i in keep_indices]
         self._split_tags = [self._split_tags[i] for i in keep_indices]
@@ -1194,12 +1492,24 @@ class EpisodicMemoryStore:
         self._starting_state_ids = [self._starting_state_ids[i] for i in keep_indices]
         self._obs_frame_ids = [self._obs_frame_ids[i] for i in keep_indices]
         self._next_obs_frame_ids = [self._next_obs_frame_ids[i] for i in keep_indices]
+        self._slot_source_transitions = [
+            self._slot_source_transitions[i] for i in keep_indices
+        ]
+        self._slot_source_starting_state_ids = [
+            self._slot_source_starting_state_ids[i] for i in keep_indices
+        ]
+        self._slot_source_obs_frame_ids = [
+            self._slot_source_obs_frame_ids[i] for i in keep_indices
+        ]
+        self._slot_source_next_obs_frame_ids = [
+            self._slot_source_next_obs_frame_ids[i] for i in keep_indices
+        ]
 
         self._size = new_size
-        self._seen_transitions = {
-            (self._episode_keys[i], int(self._step_ids_cpu[i].item())): i
-            for i in range(new_size)
-        }
+        self._seen_transitions = {}
+        for i in range(new_size):
+            for src_ep, src_step in self._slot_source_transitions[i]:
+                self._seen_transitions[(src_ep, src_step)] = i
         return removed
 
     def get_record(
@@ -1240,7 +1550,15 @@ class EpisodicMemoryStore:
             salience=float(self._salience_cpu[slot].item()),
             encoder_step=int(self._encoder_step_cpu[slot].item()),
             hit_count=int(self._hit_count_cpu[slot].item()),
+            merge_count=int(self._merge_count_cpu[slot].item()),
             last_used_step=int(self._last_used_step_cpu[slot].item()),
+            last_inserted_step=int(self._last_inserted_step_cpu[slot].item()),
+            last_merged_step=int(self._last_merged_step_cpu[slot].item()),
+            last_retrieved_step=int(self._last_retrieved_step_cpu[slot].item()),
+            source_transitions=tuple(self._slot_source_transitions[slot]),
+            source_starting_state_ids=tuple(self._slot_source_starting_state_ids[slot]),
+            source_obs_frame_ids=tuple(self._slot_source_obs_frame_ids[slot]),
+            source_next_obs_frame_ids=tuple(self._slot_source_next_obs_frame_ids[slot]),
         )
 
     def fingerprint(self) -> str:
@@ -1252,6 +1570,7 @@ class EpisodicMemoryStore:
             f"splits={self.allowed_splits}|online={self.allow_online_records}|"
             f"tau=({self.tau_dedup},{self.tau_outcome_dedup},{self.tau_insert})|"
             f"div={self.diversity_fraction}|ew={self.eviction_weights}|"
+            f"msrc={self.max_sources_per_record}|"
             f"seed={self.seed}|size={self._size}|clk={self.logical_clock}"
         )
         hasher.update(meta.encode("utf-8"))
@@ -1266,7 +1585,11 @@ class EpisodicMemoryStore:
                 self._step_ids_cpu[:n],
                 self._encoder_step_cpu[:n],
                 self._hit_count_cpu[:n],
+                self._merge_count_cpu[:n],
                 self._last_used_step_cpu[:n],
+                self._last_inserted_step_cpu[:n],
+                self._last_merged_step_cpu[:n],
+                self._last_retrieved_step_cpu[:n],
                 self._rewards_cpu[:n],
                 self._pred_error_cpu[:n],
                 self._surprise_cpu[:n],
@@ -1282,6 +1605,10 @@ class EpisodicMemoryStore:
                 self._starting_state_ids,
                 self._obs_frame_ids,
                 self._next_obs_frame_ids,
+                tuple(tuple(x) for x in self._slot_source_transitions),
+                tuple(tuple(x) for x in self._slot_source_starting_state_ids),
+                tuple(tuple(x) for x in self._slot_source_obs_frame_ids),
+                tuple(tuple(x) for x in self._slot_source_next_obs_frame_ids),
             ):
                 hasher.update(repr(tuple(item)).encode("utf-8"))
         return hasher.hexdigest()
@@ -1317,6 +1644,7 @@ class EpisodicMemoryStore:
                 "tau_insert": self.tau_insert,
                 "diversity_fraction": self.diversity_fraction,
                 "eviction_weights": self.eviction_weights,
+                "max_sources_per_record": self.max_sources_per_record,
                 "seed": self.seed,
             },
             "tensors": {
@@ -1328,7 +1656,11 @@ class EpisodicMemoryStore:
                 "step_ids": self._step_ids_cpu[:n].clone(),
                 "encoder_step": self._encoder_step_cpu[:n].clone(),
                 "hit_count": self._hit_count_cpu[:n].clone(),
+                "merge_count": self._merge_count_cpu[:n].clone(),
                 "last_used_step": self._last_used_step_cpu[:n].clone(),
+                "last_inserted_step": self._last_inserted_step_cpu[:n].clone(),
+                "last_merged_step": self._last_merged_step_cpu[:n].clone(),
+                "last_retrieved_step": self._last_retrieved_step_cpu[:n].clone(),
                 "rewards": self._rewards_cpu[:n].clone(),
                 "pred_error": self._pred_error_cpu[:n].clone(),
                 "surprise": self._surprise_cpu[:n].clone(),
@@ -1343,6 +1675,18 @@ class EpisodicMemoryStore:
                 "starting_state_ids": tuple(self._starting_state_ids),
                 "obs_frame_ids": tuple(self._obs_frame_ids),
                 "next_obs_frame_ids": tuple(self._next_obs_frame_ids),
+                "source_transitions": tuple(
+                    tuple(x) for x in self._slot_source_transitions
+                ),
+                "source_starting_state_ids": tuple(
+                    tuple(x) for x in self._slot_source_starting_state_ids
+                ),
+                "source_obs_frame_ids": tuple(
+                    tuple(x) for x in self._slot_source_obs_frame_ids
+                ),
+                "source_next_obs_frame_ids": tuple(
+                    tuple(x) for x in self._slot_source_next_obs_frame_ids
+                ),
             },
         }
 
@@ -1416,6 +1760,7 @@ class EpisodicMemoryStore:
             "tau_insert",
             "diversity_fraction",
             "eviction_weights",
+            "max_sources_per_record",
             "seed",
         }
         missing_cfg = required_cfg - set(cfg.keys())
@@ -1450,6 +1795,7 @@ class EpisodicMemoryStore:
             tau_insert=cfg["tau_insert"],
             diversity_fraction=cfg["diversity_fraction"],
             eviction_weights=cfg["eviction_weights"],
+            max_sources_per_record=cfg["max_sources_per_record"],
             seed=cfg["seed"],
             device=map_location,
         )
@@ -1478,7 +1824,11 @@ class EpisodicMemoryStore:
             "step_ids": (torch.int64, (size,)),
             "encoder_step": (torch.int64, (size,)),
             "hit_count": (torch.int64, (size,)),
+            "merge_count": (torch.int64, (size,)),
             "last_used_step": (torch.int64, (size,)),
+            "last_inserted_step": (torch.int64, (size,)),
+            "last_merged_step": (torch.int64, (size,)),
+            "last_retrieved_step": (torch.int64, (size,)),
             "rewards": (torch.float32, (size,)),
             "pred_error": (torch.float32, (size,)),
             "surprise": (torch.float32, (size,)),
@@ -1511,6 +1861,10 @@ class EpisodicMemoryStore:
             "starting_state_ids",
             "obs_frame_ids",
             "next_obs_frame_ids",
+            "source_transitions",
+            "source_starting_state_ids",
+            "source_obs_frame_ids",
+            "source_next_obs_frame_ids",
         )
         missing_p = set(expected_prov) - set(prov.keys())
         if missing_p:
@@ -1539,7 +1893,6 @@ class EpisodicMemoryStore:
             split_tags.append(st)  # type: ignore[arg-type]
 
         episode_keys: list[EpisodeKey] = []
-        seen: dict[tuple[EpisodeKey, int], int] = {}
         step_list = tensors["step_ids"].tolist()
         for i, raw_ep in enumerate(prov["episode_keys"]):
             ep_key = validate_episode_key(raw_ep, f"episode_keys[{i}]")
@@ -1550,11 +1903,6 @@ class EpisodicMemoryStore:
             sid = int(step_list[i])
             if sid < 0:
                 raise ValueError(f"step_ids[{i}] must be >= 0, got {sid}")
-            if (ep_key, sid) in seen:
-                raise ValueError(
-                    f"Duplicate (episode_key={ep_key}, step_id={sid}) in loaded store"
-                )
-            seen[(ep_key, sid)] = i
             episode_keys.append(ep_key)
 
         start_ids = [
@@ -1569,6 +1917,74 @@ class EpisodicMemoryStore:
             validate_non_empty_str(x, f"next_obs_frame_ids[{i}]")
             for i, x in enumerate(prov["next_obs_frame_ids"])
         ]
+
+        seen: dict[tuple[EpisodeKey, int], int] = {}
+        slot_src_trans: list[list[tuple[EpisodeKey, int]]] = []
+        slot_src_starts: list[list[str | None]] = []
+        slot_src_obs: list[list[str]] = []
+        slot_src_next_obs: list[list[str]] = []
+        for i in range(size):
+            raw_st = prov["source_transitions"][i]
+            raw_ss = prov["source_starting_state_ids"][i]
+            raw_so = prov["source_obs_frame_ids"][i]
+            raw_sn = prov["source_next_obs_frame_ids"][i]
+            if (
+                not isinstance(raw_st, (tuple, list))
+                or not isinstance(raw_ss, (tuple, list))
+                or not isinstance(raw_so, (tuple, list))
+                or not isinstance(raw_sn, (tuple, list))
+            ):
+                raise ValueError(f"Slot {i} source provenance fields must be sequences")
+            n_src = len(raw_st)
+            if n_src < 1 or n_src > store.max_sources_per_record:
+                raise ValueError(
+                    f"Slot {i} source count {n_src} outside [1, {store.max_sources_per_record}]"
+                )
+            if len(raw_ss) != n_src or len(raw_so) != n_src or len(raw_sn) != n_src:
+                raise ValueError(f"Slot {i} source provenance length mismatch")
+
+            s_trans_i: list[tuple[EpisodeKey, int]] = []
+            s_starts_i: list[str | None] = []
+            s_obs_i: list[str] = []
+            s_next_i: list[str] = []
+            for j in range(n_src):
+                pair = raw_st[j]
+                if not isinstance(pair, (tuple, list)) or len(pair) != 2:
+                    raise ValueError(f"Invalid source_transitions[{i}][{j}]: {pair!r}")
+                s_ep = validate_episode_key(pair[0], f"source_transitions[{i}][{j}][0]")
+                if s_ep[0] != env_ids[i]:
+                    raise ValueError(
+                        f"source_transitions[{i}][{j}] env ({s_ep[0]!r}) != env_ids[{i}] ({env_ids[i]!r})"
+                    )
+                s_step = validate_int(pair[1], f"source_transitions[{i}][{j}][1]", min_value=0)
+                if (s_ep, s_step) in seen:
+                    raise ValueError(
+                        f"Duplicate source (episode_key={s_ep}, step_id={s_step}) in loaded store"
+                    )
+                seen[(s_ep, s_step)] = i
+                s_trans_i.append((s_ep, s_step))
+                s_starts_i.append(
+                    validate_optional_non_empty_str(
+                        raw_ss[j], f"source_starting_state_ids[{i}][{j}]"
+                    )
+                )
+                s_obs_i.append(
+                    validate_non_empty_str(raw_so[j], f"source_obs_frame_ids[{i}][{j}]")
+                )
+                s_next_i.append(
+                    validate_non_empty_str(
+                        raw_sn[j], f"source_next_obs_frame_ids[{i}][{j}]"
+                    )
+                )
+
+            if s_trans_i[0] != (episode_keys[i], int(step_list[i])):
+                raise ValueError(
+                    f"Slot {i} canonical identity does not match source_transitions[{i}][0]"
+                )
+            slot_src_trans.append(s_trans_i)
+            slot_src_starts.append(s_starts_i)
+            slot_src_obs.append(s_obs_i)
+            slot_src_next_obs.append(s_next_i)
 
         if bool(((tensors["action_tokens"] < 0) | (tensors["action_tokens"] >= store.num_actions)).any().item()):
             raise ValueError("Loaded action_tokens out of valid range")
@@ -1585,6 +2001,10 @@ class EpisodicMemoryStore:
         store._starting_state_ids = start_ids
         store._obs_frame_ids = obs_ids
         store._next_obs_frame_ids = next_obs_ids
+        store._slot_source_transitions = slot_src_trans
+        store._slot_source_starting_state_ids = slot_src_starts
+        store._slot_source_obs_frame_ids = slot_src_obs
+        store._slot_source_next_obs_frame_ids = slot_src_next_obs
 
         # Populate CPU canonical arrays.
         store._state_keys_cpu[:size].copy_(tensors["state_keys"])
@@ -1594,7 +2014,11 @@ class EpisodicMemoryStore:
         store._step_ids_cpu[:size].copy_(tensors["step_ids"])
         store._encoder_step_cpu[:size].copy_(tensors["encoder_step"])
         store._hit_count_cpu[:size].copy_(tensors["hit_count"])
+        store._merge_count_cpu[:size].copy_(tensors["merge_count"])
         store._last_used_step_cpu[:size].copy_(tensors["last_used_step"])
+        store._last_inserted_step_cpu[:size].copy_(tensors["last_inserted_step"])
+        store._last_merged_step_cpu[:size].copy_(tensors["last_merged_step"])
+        store._last_retrieved_step_cpu[:size].copy_(tensors["last_retrieved_step"])
         store._rewards_cpu[:size].copy_(tensors["rewards"])
         store._pred_error_cpu[:size].copy_(tensors["pred_error"])
         store._surprise_cpu[:size].copy_(tensors["surprise"])
@@ -1640,4 +2064,42 @@ class EpisodicMemoryStore:
         store._next_obs_frame_codes[:size].copy_(
             torch.tensor(next_obs_codes, dtype=torch.int64, device=store.device)
         )
+
+        src_ep_mat = torch.full(
+            (size, store.max_sources_per_record), -1, dtype=torch.int64, device="cpu"
+        )
+        src_step_mat = torch.full(
+            (size, store.max_sources_per_record), -1, dtype=torch.int64, device="cpu"
+        )
+        src_start_mat = torch.full(
+            (size, store.max_sources_per_record), -1, dtype=torch.int64, device="cpu"
+        )
+        src_obs_mat = torch.full(
+            (size, store.max_sources_per_record), -1, dtype=torch.int64, device="cpu"
+        )
+        src_next_mat = torch.full(
+            (size, store.max_sources_per_record), -1, dtype=torch.int64, device="cpu"
+        )
+        src_cnt_vec = torch.zeros((size,), dtype=torch.int64, device="cpu")
+        for i in range(size):
+            n_src = len(slot_src_trans[i])
+            src_cnt_vec[i] = n_src
+            for j in range(n_src):
+                s_ep, s_step = slot_src_trans[i][j]
+                s_start = slot_src_starts[i][j]
+                src_ep_mat[i, j] = store._episode_intern.get_or_add(s_ep)
+                src_step_mat[i, j] = s_step
+                src_start_mat[i, j] = (
+                    -1 if s_start is None else store._start_state_intern.get_or_add(s_start)
+                )
+                src_obs_mat[i, j] = store._frame_intern.get_or_add(slot_src_obs[i][j])
+                src_next_mat[i, j] = store._frame_intern.get_or_add(
+                    slot_src_next_obs[i][j]
+                )
+        store._source_episode_codes[:size].copy_(src_ep_mat.to(store.device))
+        store._source_step_ids[:size].copy_(src_step_mat.to(store.device))
+        store._source_start_state_codes[:size].copy_(src_start_mat.to(store.device))
+        store._source_obs_frame_codes[:size].copy_(src_obs_mat.to(store.device))
+        store._source_next_obs_frame_codes[:size].copy_(src_next_mat.to(store.device))
+        store._source_counts[:size].copy_(src_cnt_vec.to(store.device))
         return store

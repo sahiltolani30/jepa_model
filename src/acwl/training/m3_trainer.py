@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+import copy
 from dataclasses import dataclass
 import json
 import math
@@ -12,6 +13,7 @@ from typing import Any, Literal
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from acwl.data.storage import EpisodeKey
 from acwl.memory.episodic import EpisodicMemoryStore
@@ -229,11 +231,9 @@ def populate_episodic_store(
                     surprise=float(surprises[i].item()),
                     salience=float(saliences[i].item()),
                     encoder_step=enc_step,
-                    current_step=logical_t,
                     force_insert=force_insert,
                 )
                 counts[status] += 1
-                logical_t += 1
     finally:
         base_model.train(was_training)
 
@@ -248,24 +248,35 @@ def calibrate_memory_on_val(
     val_sampler: M3ReplaySampler,
     *,
     key_grid_sizes: Sequence[Literal[2, 4]] = (2, 4),
-    sim_floors: Sequence[float] = (0.0, 0.5, 0.8),
-    tau_outcome_dedups: Sequence[float] = (0.95,),
+    sim_floors: Sequence[float] = (0.0, 0.5, 0.75),
+    tau_outcome_dedups: Sequence[float] = (0.90, 0.95, 0.99),
     capacity: int = 4096,
     value_grid_size: int = 2,
     top_m: int = 4,
     temperature: float = 0.1,
     tau_dedup: float = 0.97,
     tau_insert: float = 0.0,
+    max_sources_per_record: int = 16,
     use_surprise: bool = True,
     batch_size: int = 32,
+    calibration_train_steps: int = 25,
+    learning_rate: float = 3e-4,
+    weight_decay: float = 1e-4,
+    grad_clip_norm: float = 1.0,
+    one_step_weight: float = 0.5,
     huber_delta: float = 1.0,
     normalize_features: bool = True,
+    horizon_weights: Sequence[float] | None = None,
+    calibration_seed: int = 0,
     device: str | torch.device = "cpu",
 ) -> CalibrationResult:
     """Select ``(key_grid_size, sim_floor, tau_outcome_dedup)`` strictly on ``val_sampler``.
 
-    Rebuilds the ``'train'`` ``EpisodicMemoryStore`` whenever ``key_grid_size`` or
-    ``tau_outcome_dedup`` changes, and strictly forbids ``split_tag == 'test'``.
+    For each candidate combination, populates a fresh ``'train'`` ``EpisodicMemoryStore``,
+    clones the initial ``bridge`` weights + fresh AdamW optimizer from ``calibration_seed``,
+    trains strictly on ``train_sampler`` for ``calibration_train_steps`` steps so the
+    memory gate/bridge actually engages, and evaluates on ``val_sampler`` in ``eval()``
+    mode without mutating the store or caller's ``bridge``.
     """
     if not isinstance(train_sampler, M3ReplaySampler) or train_sampler.split_tag != "train":
         raise ValueError("train_sampler must be an M3ReplaySampler with split_tag == 'train'")
@@ -274,7 +285,12 @@ def calibrate_memory_on_val(
     if not key_grid_sizes or not sim_floors or not tau_outcome_dedups:
         raise ValueError("key_grid_sizes, sim_floors, and tau_outcome_dedups must be non-empty")
 
+    train_steps = validate_int(calibration_train_steps, "calibration_train_steps", min_value=1)
+    cal_seed = validate_int(calibration_seed, "calibration_seed", min_value=0)
+    lr_val = _validate_finite_float(learning_rate, "learning_rate", strictly_positive=True)
+    wd_val = _validate_finite_float(weight_decay, "weight_decay", min_value=0.0)
     dev = canonical_device(device)
+
     grid_vals: list[Literal[2, 4]] = []
     for gk in key_grid_sizes:
         gk_int = validate_int(gk, "key_grid_size")
@@ -282,17 +298,25 @@ def calibrate_memory_on_val(
             raise ValueError(f"key_grid_size must be 2 or 4, got {gk_int}")
         grid_vals.append(gk_int)  # type: ignore[arg-type]
 
-    floor_vals = [
-        validate_finite_float(sf, "sim_floor", min_value=-1.0, max_value=1.0)
-        for sf in sim_floors
-    ]
-    tau_vals = [
-        validate_finite_float(td, "tau_outcome_dedup", min_value=-1.0, max_value=1.0)
-        for td in tau_outcome_dedups
-    ]
+    floor_vals = sorted(
+        {
+            validate_finite_float(sf, "sim_floor", min_value=-1.0, max_value=1.0)
+            for sf in sim_floors
+        }
+    )
+    tau_vals = sorted(
+        {
+            validate_finite_float(td, "tau_outcome_dedup", min_value=-1.0, max_value=1.0)
+            for td in tau_outcome_dedups
+        }
+    )
+
+    init_bridge_state = {
+        k: v.detach().cpu().clone() for k, v in bridge.state_dict().items()
+    }
 
     trials: list[dict[str, float | int]] = []
-    best_loss = float("inf")
+    best_key: tuple[float, int, float, float] | None = None
     best_combo: tuple[Literal[2, 4], float, float] | None = None
     best_store: EpisodicMemoryStore | None = None
 
@@ -308,6 +332,8 @@ def calibrate_memory_on_val(
                 tau_dedup=tau_dedup,
                 tau_outcome_dedup=tau_out,
                 tau_insert=tau_insert,
+                max_sources_per_record=max_sources_per_record,
+                seed=cal_seed,
                 device=dev,
             )
             populate_episodic_store(
@@ -319,6 +345,11 @@ def calibrate_memory_on_val(
                 device=dev,
             )
             for sim_floor in floor_vals:
+                seed_everything(cal_seed)
+                cand_bridge = copy.deepcopy(bridge)
+                cand_bridge.load_state_dict(init_bridge_state)
+                cand_bridge.to(dev)
+
                 retriever = MemoryRetriever(
                     store,
                     top_m=top_m,
@@ -328,49 +359,67 @@ def calibrate_memory_on_val(
                 )
                 m3_model = MemoryAugmentedWorldModel(
                     base_model=base_model,
-                    bridge=bridge,
+                    bridge=cand_bridge,
                     retriever=retriever,
                     key_grid_size=g_k,
                     value_grid_size=value_grid_size,
                     freeze_base_model=True,
                     retrieval_scope="k0_only",
                 )
-                dummy_opt = torch.optim.SGD(m3_model.online_parameters(), lr=1e-3)
+                opt = torch.optim.AdamW(
+                    m3_model.online_parameters(), lr=lr_val, weight_decay=wd_val
+                )
                 trainer = M3Trainer(
                     m3_model,
-                    optimizer=dummy_opt,
+                    optimizer=opt,
+                    horizon_weights=horizon_weights,
                     huber_delta=huber_delta,
                     normalize_features=normalize_features,
+                    one_step_weight=one_step_weight,
+                    grad_clip_norm=grad_clip_norm,
                     device=dev,
                 )
+                cal_rng = np.random.default_rng(cal_seed)
+                for _ in range(train_steps):
+                    train_batch = train_sampler.sample_batch(batch_size, cal_rng)
+                    trainer.train_step(train_batch)
+
                 val_metrics = trainer.evaluate(
-                    val_sampler, batch_size=batch_size, mode="normal"
+                    val_sampler,
+                    batch_size=batch_size,
+                    eval_seed=cal_seed,
+                    mode="normal",
                 )
                 val_loss = float(val_metrics["val_loss"])
+                alpha_final = float(cand_bridge.alpha_mem.detach().item())
                 trials.append(
                     {
                         "key_grid_size": int(g_k),
                         "sim_floor": float(sim_floor),
                         "tau_outcome_dedup": float(tau_out),
+                        "train_steps": int(train_steps),
+                        "seed": int(cal_seed),
                         "val_loss": val_loss,
                         "val_1step_loss": float(val_metrics["val_1step_loss"]),
                         "val_retrieval_hit_rate": float(
                             val_metrics["val_retrieval_hit_rate"]
                         ),
+                        "alpha_mem_final": alpha_final,
                         "store_size": int(len(store)),
                     }
                 )
-                if best_combo is None or val_loss < best_loss:
-                    best_loss = val_loss
+                cand_rank = (val_loss, int(g_k), float(tau_out), float(sim_floor))
+                if best_key is None or cand_rank < best_key:
+                    best_key = cand_rank
                     best_combo = (g_k, sim_floor, tau_out)
                     best_store = store
 
-    assert best_combo is not None and best_store is not None
+    assert best_combo is not None and best_store is not None and best_key is not None
     return CalibrationResult(
         best_key_grid_size=best_combo[0],
         best_sim_floor=best_combo[1],
         best_tau_outcome_dedup=best_combo[2],
-        best_val_loss=best_loss,
+        best_val_loss=float(best_key[0]),
         trials=tuple(trials),
         rebuilt_store=best_store,
     )
@@ -964,3 +1013,305 @@ class M3Trainer:
             history.append(record)
 
         return history
+
+
+def _forward_1step_latents(
+    model: WorldModel | MemoryAugmentedWorldModel,
+    batch_dev: Any,
+    *,
+    mode: str = "normal",
+    eval_seed: int = 0,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Run ``eval()`` 1-step forward for either ``WorldModel`` or ``MemoryAugmentedWorldModel``."""
+    ctx_actions = (
+        batch_dev.context_actions
+        if batch_dev.context_actions.shape[1] > 0
+        else None
+    )
+    if isinstance(model, MemoryAugmentedWorldModel):
+        query_meta = batch_dev.to_query_metadata(for_training=False)
+        out = model(
+            context_obs_hwc=batch_dev.context_obs,
+            rollout_actions=batch_dev.rollout_actions,
+            target_obs_hwc=batch_dev.target_obs,
+            context_actions=ctx_actions,
+            context_mask=batch_dev.context_mask,
+            action_mask=batch_dev.valid_mask,
+            action_repeats=batch_dev.action_repeats,
+            query_meta=query_meta,
+            eval_mode=mode,  # type: ignore[arg-type]
+            eval_seed=eval_seed,
+        )
+    else:
+        out = model(
+            context_obs_hwc=batch_dev.context_obs,
+            rollout_actions=batch_dev.rollout_actions,
+            target_obs_hwc=batch_dev.target_obs,
+            context_actions=ctx_actions,
+            context_mask=batch_dev.context_mask,
+            action_mask=batch_dev.valid_mask,
+        )
+    if out.target_latents is None:
+        raise RuntimeError("target_latents must be present when target_obs_hwc is passed")
+    return out.pred_latents[:, 0], out.target_latents[:, 0]
+
+
+def _pairwise_latent_huber(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    *,
+    normalize_features: bool,
+    huber_delta: float,
+) -> torch.Tensor:
+    """Compute per-sample 1-step Huber loss between ``pred [B, N, D]`` and ``target [B, N, D]``."""
+    p = F.normalize(pred, p=2, dim=-1, eps=1e-8) if normalize_features else pred
+    t = F.normalize(target, p=2, dim=-1, eps=1e-8) if normalize_features else target
+    return F.huber_loss(p, t, reduction="none", delta=huber_delta).mean(dim=(-2, -1))
+
+
+@torch.no_grad()
+def evaluate_static_toggle_h1(
+    model: WorldModel | MemoryAugmentedWorldModel,
+    eval_sampler: Any,
+    *,
+    action_names: Sequence[str],
+    batch_size: int = 32,
+    eval_seed: int = 0,
+    normalize_features: bool = True,
+    huber_delta: float = 1.0,
+    mode: str = "normal",
+    static_diff_threshold: float = 1e-6,
+    device: str | torch.device = "cpu",
+) -> dict[str, float]:
+    """Compute genuine 1-step prediction loss on static ``toggle`` transitions (R3)."""
+    dev = canonical_device(device)
+    toggle_idx: int | None = None
+    for idx, name in enumerate(action_names):
+        if isinstance(name, str) and name.strip().lower() == "toggle":
+            toggle_idx = idx
+            break
+    if toggle_idx is None:
+        return {
+            "static_toggle_h1": float("nan"),
+            "static_toggle_count": 0.0,
+            "static_toggle_available": 0.0,
+        }
+
+    was_training = model.training
+    model.eval()
+    total_loss = 0.0
+    total_count = 0
+    try:
+        for batch in eval_sampler.iter_batches(batch_size, shuffle=False):
+            batch_dev = batch.to(dev)
+            valid_0 = batch_dev.valid_mask[:, 0]
+            is_toggle = batch_dev.rollout_actions[:, 0] == toggle_idx
+            frame_diff = (
+                (batch_dev.context_obs[:, -1] - batch_dev.target_obs[:, 0])
+                .abs()
+                .amax(dim=(1, 2, 3))
+            )
+            mask = valid_0 & is_toggle & (frame_diff <= static_diff_threshold)
+            if not bool(mask.any().item()):
+                continue
+            pred_0, tgt_0 = _forward_1step_latents(
+                model, batch_dev, mode=mode, eval_seed=eval_seed
+            )
+            losses = _pairwise_latent_huber(
+                pred_0[mask],
+                tgt_0[mask],
+                normalize_features=normalize_features,
+                huber_delta=huber_delta,
+            )
+            total_loss += float(losses.sum().item())
+            total_count += int(mask.sum().item())
+    finally:
+        model.train(was_training)
+
+    if total_count == 0:
+        return {
+            "static_toggle_h1": float("nan"),
+            "static_toggle_count": 0.0,
+            "static_toggle_available": 0.0,
+        }
+    return {
+        "static_toggle_h1": total_loss / float(total_count),
+        "static_toggle_count": float(total_count),
+        "static_toggle_available": 1.0,
+    }
+
+
+@torch.no_grad()
+def evaluate_counterfactual_ranking(
+    model: WorldModel | MemoryAugmentedWorldModel,
+    eval_sampler: Any,
+    *,
+    anchor_step_by_episode: Mapping[EpisodeKey, int] | None = None,
+    starting_state_id_by_episode: Mapping[EpisodeKey, str] | None = None,
+    batch_size: int = 32,
+    eval_seed: int = 0,
+    normalize_features: bool = True,
+    huber_delta: float = 1.0,
+    mode: str = "normal",
+    min_outcome_diff: float = 1e-6,
+    device: str | torch.device = "cpu",
+) -> dict[str, float]:
+    """Compute genuine counterfactual action-outcome top-1 ranking accuracy at anchor steps only (R3)."""
+    dev = canonical_device(device)
+    sampler_anchors = getattr(eval_sampler, "anchor_step_by_episode", None)
+    eff_anchors: Mapping[EpisodeKey, int] | None = (
+        anchor_step_by_episode
+        if anchor_step_by_episode is not None
+        else (sampler_anchors if isinstance(sampler_anchors, Mapping) else None)
+    )
+    sampler_sids = getattr(eval_sampler, "starting_state_id_by_episode", None)
+    eff_sids: Mapping[EpisodeKey, str] | None = (
+        starting_state_id_by_episode
+        if starting_state_id_by_episode is not None
+        else (sampler_sids if isinstance(sampler_sids, Mapping) else None)
+    )
+
+    was_training = model.training
+    model.eval()
+    grouped: dict[
+        str,
+        dict[
+            int,
+            tuple[
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+            ],
+        ],
+    ] = {}
+    try:
+        for batch in eval_sampler.iter_batches(batch_size, shuffle=False):
+            batch_dev = batch.to(dev)
+            pred_0, tgt_0 = _forward_1step_latents(
+                model, batch_dev, mode=mode, eval_seed=eval_seed
+            )
+            valid_cpu = batch_dev.valid_mask[:, 0].detach().cpu().tolist()
+            actions_cpu = batch_dev.rollout_actions[:, 0].detach().cpu().tolist()
+            step_0_cpu = batch_dev.step_ids[:, 0].detach().cpu().tolist()
+            ep_keys = getattr(batch_dev, "episode_keys", None)
+            start_ids = getattr(batch_dev, "starting_state_ids", None)
+            batch_anchors = getattr(batch_dev, "counterfactual_anchor_steps", None)
+
+            for i, is_valid in enumerate(valid_cpu):
+                if not is_valid:
+                    continue
+                ep_key = ep_keys[i] if ep_keys is not None else None
+                anchor_step: int | None = None
+                if batch_anchors is not None:
+                    anchor_step = batch_anchors[i]
+                elif eff_anchors is not None and ep_key is not None:
+                    anchor_step = eff_anchors.get(ep_key)
+
+                # Never fall back to non-anchor transitions when anchor metadata is absent.
+                if anchor_step is None:
+                    continue
+                if int(step_0_cpu[i]) != int(anchor_step):
+                    continue
+
+                s_id: str | None = None
+                if start_ids is not None:
+                    s_id = start_ids[i]
+                elif eff_sids is not None and ep_key is not None:
+                    s_id = eff_sids.get(ep_key)
+                if s_id is None:
+                    continue
+
+                act = int(actions_cpu[i])
+                state_map = grouped.setdefault(s_id, {})
+                if act in state_map:
+                    raise ValueError(
+                        f"Duplicate intervention-anchor branch for starting_state_id={s_id!r}, action={act}"
+                    )
+                state_map[act] = (
+                    pred_0[i].detach().cpu(),
+                    tgt_0[i].detach().cpu(),
+                    batch_dev.target_obs[i, 0].detach().cpu(),
+                    batch_dev.context_obs[i].detach().cpu(),
+                    batch_dev.context_mask[i].detach().cpu(),
+                    batch_dev.context_actions[i].detach().cpu(),
+                )
+    finally:
+        model.train(was_training)
+
+    correct = 0
+    probes = 0
+    chance_sum = 0.0
+    for s_id in sorted(grouped.keys()):
+        actions_map = grouped[s_id]
+        if len(actions_map) < 2:
+            continue
+        act_keys = sorted(actions_map.keys())
+
+        # Verify all candidate branches share the exact same starting observation/context.
+        ref_ctx_obs = actions_map[act_keys[0]][3]
+        ref_ctx_mask = actions_map[act_keys[0]][4]
+        ref_ctx_act = actions_map[act_keys[0]][5]
+        valid_ctx_act = (
+            ref_ctx_mask[:-1] & ref_ctx_mask[1:]
+            if ref_ctx_act.numel() > 0
+            else None
+        )
+        for a in act_keys[1:]:
+            _, _, _, ctx_obs_a, ctx_mask_a, ctx_act_a = actions_map[a]
+            if not torch.equal(ctx_mask_a, ref_ctx_mask):
+                raise ValueError(
+                    f"Inconsistent starting context_mask across counterfactual branches for starting_state_id={s_id!r}"
+                )
+            if not torch.equal(ctx_obs_a[ctx_mask_a], ref_ctx_obs[ref_ctx_mask]):
+                raise ValueError(
+                    f"Inconsistent starting context_obs across counterfactual branches for starting_state_id={s_id!r}"
+                )
+            if valid_ctx_act is not None and bool(valid_ctx_act.any().item()):
+                if not torch.equal(ctx_act_a[valid_ctx_act], ref_ctx_act[valid_ctx_act]):
+                    raise ValueError(
+                        f"Inconsistent starting context_actions across counterfactual branches for starting_state_id={s_id!r}"
+                    )
+
+        obs_stack = torch.stack([actions_map[a][2] for a in act_keys], dim=0)
+        # Check if at least two actions produce genuinely distinct outcome frames.
+        max_pair_diff = 0.0
+        for i in range(len(act_keys)):
+            for j in range(i + 1, len(act_keys)):
+                diff = float((obs_stack[i] - obs_stack[j]).abs().max().item())
+                if diff > max_pair_diff:
+                    max_pair_diff = diff
+        if max_pair_diff <= min_outcome_diff:
+            continue
+
+        tgt_stack = torch.stack([actions_map[a][1] for a in act_keys], dim=0)
+        n_cands = len(act_keys)
+        for idx_a, a in enumerate(act_keys):
+            pred_a = actions_map[a][0].unsqueeze(0).expand_as(tgt_stack)
+            dists = _pairwise_latent_huber(
+                pred_a,
+                tgt_stack,
+                normalize_features=normalize_features,
+                huber_delta=huber_delta,
+            )
+            best_idx = int(torch.argmin(dists).item())
+            if best_idx == idx_a:
+                correct += 1
+            probes += 1
+            chance_sum += 1.0 / float(n_cands)
+
+    if probes == 0:
+        return {
+            "distinct_outcome_top1": float("nan"),
+            "distinct_outcome_probes": 0.0,
+            "distinct_outcome_chance": float("nan"),
+            "distinct_outcome_available": 0.0,
+        }
+    return {
+        "distinct_outcome_top1": float(correct) / float(probes),
+        "distinct_outcome_probes": float(probes),
+        "distinct_outcome_chance": chance_sum / float(probes),
+        "distinct_outcome_available": 1.0,
+    }
