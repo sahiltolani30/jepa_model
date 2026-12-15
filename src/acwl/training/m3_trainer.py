@@ -48,6 +48,9 @@ _ALLOWED_EVAL_MODES = (
     "zeroed_bridge",
     "retrieval_shuffled",
     "action_mismatch",
+    "random_retrieval",
+    "irrelevant_state",
+    "memory_content_permutation",
 )
 
 

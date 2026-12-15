@@ -28,6 +28,9 @@ _ALLOWED_EVAL_MODES = (
     "zeroed_bridge",
     "retrieval_shuffled",
     "action_mismatch",
+    "random_retrieval",
+    "irrelevant_state",
+    "memory_content_permutation",
 )
 
 
@@ -193,6 +196,9 @@ class MemoryAugmentedWorldModel(nn.Module):
             "zeroed_bridge",
             "retrieval_shuffled",
             "action_mismatch",
+            "random_retrieval",
+            "irrelevant_state",
+            "memory_content_permutation",
         ] = "normal",
         eval_seed: int = 0,
     ) -> MemoryWorldModelOutput:
@@ -368,34 +374,149 @@ class MemoryAugmentedWorldModel(nn.Module):
                     all_action_ids
                 ).detach()
 
-                retrieved_k0 = self.retriever.query_step(
-                    q_0,
-                    rollout_actions[:, 0].to(torch.int64),
-                    repeats[:, 0],
-                    action_embeds[:, 0].detach(),
-                    query_meta,
-                    k_step=0,
-                    action_embeds_table=action_embeds_table,
-                    override_action_tokens=override_action_tokens,
-                    override_action_embeds=override_action_embeds,
-                    record_hits=False,
-                )
+                if eval_mode == "random_retrieval":
+                    store = self.retriever.store
+                    train_mask = store.intern_codes_view()[0] == 0
+                    train_indices = torch.nonzero(train_mask, as_tuple=False).flatten().cpu()
+                    top_m = self.retriever.top_m
+                    if train_indices.numel() == 0:
+                        retrieved_k0 = RetrievedMemoryBatch.empty(
+                            batch_size,
+                            top_m,
+                            self.bridge.num_mem_tokens,
+                            self.latent_dim,
+                            device=z_context.device,
+                        )
+                    else:
+                        cpu_gen = torch.Generator(device="cpu").manual_seed(seed)
+                        k_take = min(top_m, int(train_indices.numel()))
+                        rand_pos = torch.randint(
+                            0,
+                            int(train_indices.numel()),
+                            (batch_size, k_take),
+                            generator=cpu_gen,
+                            dtype=torch.int64,
+                        )
+                        sel_idx = train_indices[rand_pos].to(device=z_context.device)
+                        if k_take < top_m:
+                            pad = torch.full(
+                                (batch_size, top_m - k_take),
+                                -1,
+                                dtype=torch.int64,
+                                device=z_context.device,
+                            )
+                            sel_idx = torch.cat([sel_idx, pad], dim=-1)
+                        sel_valid = sel_idx >= 0
+                        safe_idx = sel_idx.clamp_min(0)
+                        deltas = store.outcome_deltas_view()[safe_idx] * sel_valid.unsqueeze(-1).unsqueeze(-1).to(torch.float32)
+                        w_raw = sel_valid.to(torch.float32)
+                        weights = w_raw / w_raw.sum(dim=-1, keepdim=True).clamp_min(1.0)
+                        q_n = torch.nn.functional.normalize(q_0.detach(), p=2, dim=-1, eps=1e-8)
+                        sims = torch.clamp(torch.matmul(q_n, store.state_keys_view().t()), -1.0, 1.0)
+                        sel_sims = sims.gather(1, safe_idx)
+                        max_sim = torch.where(sel_valid, sel_sims, sel_sims.new_full((), -2.0)).max(dim=-1).values
+                        mean_surp = (weights * store.surprise_view()[safe_idx]).sum(dim=-1)
+                        retrieved_k0 = RetrievedMemoryBatch(
+                            outcome_deltas=deltas,
+                            weights=weights,
+                            valid_mask=sel_valid,
+                            max_similarity=max_sim,
+                            mean_surprise=mean_surp,
+                            retrieved_indices=sel_idx,
+                        )
+                elif eval_mode == "irrelevant_state":
+                    store = self.retriever.store
+                    train_mask = store.intern_codes_view()[0] == 0
+                    top_m = self.retriever.top_m
+                    if not bool(train_mask.any().item()):
+                        retrieved_k0 = RetrievedMemoryBatch.empty(
+                            batch_size,
+                            top_m,
+                            self.bridge.num_mem_tokens,
+                            self.latent_dim,
+                            device=z_context.device,
+                        )
+                    else:
+                        q_n = torch.nn.functional.normalize(q_0.detach(), p=2, dim=-1, eps=1e-8)
+                        sims = torch.clamp(torch.matmul(q_n, store.state_keys_view().t()), -1.0, 1.0)
+                        # Pick lowest-similarity train records (least relevant starting states).
+                        neg_sims = torch.where(
+                            train_mask.unsqueeze(0),
+                            -sims,
+                            sims.new_full((), -1e9),
+                        )
+                        k_take = min(top_m, int(train_mask.sum().item()))
+                        _, sel_idx = torch.topk(neg_sims, k=k_take, dim=-1)
+                        if k_take < top_m:
+                            pad = torch.full(
+                                (batch_size, top_m - k_take),
+                                -1,
+                                dtype=torch.int64,
+                                device=z_context.device,
+                            )
+                            sel_idx = torch.cat([sel_idx, pad], dim=-1)
+                        sel_valid = sel_idx >= 0
+                        safe_idx = sel_idx.clamp_min(0)
+                        deltas = store.outcome_deltas_view()[safe_idx] * sel_valid.unsqueeze(-1).unsqueeze(-1).to(torch.float32)
+                        w_raw = sel_valid.to(torch.float32)
+                        weights = w_raw / w_raw.sum(dim=-1, keepdim=True).clamp_min(1.0)
+                        sel_sims = sims.gather(1, safe_idx)
+                        max_sim = torch.where(sel_valid, sel_sims, sel_sims.new_full((), -2.0)).max(dim=-1).values
+                        mean_surp = (weights * store.surprise_view()[safe_idx]).sum(dim=-1)
+                        retrieved_k0 = RetrievedMemoryBatch(
+                            outcome_deltas=deltas,
+                            weights=weights,
+                            valid_mask=sel_valid,
+                            max_similarity=max_sim,
+                            mean_surprise=mean_surp,
+                            retrieved_indices=sel_idx,
+                        )
+                else:
+                    retrieved_k0 = self.retriever.query_step(
+                        q_0,
+                        rollout_actions[:, 0].to(torch.int64),
+                        repeats[:, 0],
+                        action_embeds[:, 0].detach(),
+                        query_meta,
+                        k_step=0,
+                        action_embeds_table=action_embeds_table,
+                        override_action_tokens=override_action_tokens,
+                        override_action_embeds=override_action_embeds,
+                        record_hits=False,
+                    )
 
-                if eval_mode == "retrieval_shuffled":
-                    cpu_gen = torch.Generator(device="cpu").manual_seed(seed)
-                    perm = torch.randperm(batch_size, generator=cpu_gen).to(
-                        device=retrieved_k0.outcome_deltas.device
-                    )
-                    retrieved_k0 = RetrievedMemoryBatch(
-                        outcome_deltas=retrieved_k0.outcome_deltas.index_select(0, perm),
-                        weights=retrieved_k0.weights.index_select(0, perm),
-                        valid_mask=retrieved_k0.valid_mask.index_select(0, perm),
-                        max_similarity=retrieved_k0.max_similarity.index_select(0, perm),
-                        mean_surprise=retrieved_k0.mean_surprise.index_select(0, perm),
-                        retrieved_indices=retrieved_k0.retrieved_indices.index_select(
-                            0, perm
-                        ),
-                    )
+                    if eval_mode == "retrieval_shuffled":
+                        cpu_gen = torch.Generator(device="cpu").manual_seed(seed)
+                        perm = torch.randperm(batch_size, generator=cpu_gen).to(
+                            device=retrieved_k0.outcome_deltas.device
+                        )
+                        retrieved_k0 = RetrievedMemoryBatch(
+                            outcome_deltas=retrieved_k0.outcome_deltas.index_select(0, perm),
+                            weights=retrieved_k0.weights.index_select(0, perm),
+                            valid_mask=retrieved_k0.valid_mask.index_select(0, perm),
+                            max_similarity=retrieved_k0.max_similarity.index_select(0, perm),
+                            mean_surprise=retrieved_k0.mean_surprise.index_select(0, perm),
+                            retrieved_indices=retrieved_k0.retrieved_indices.index_select(
+                                0, perm
+                            ),
+                        )
+                    elif eval_mode == "memory_content_permutation":
+                        cpu_gen = torch.Generator(device="cpu").manual_seed(seed)
+                        perm = torch.randperm(batch_size, generator=cpu_gen).to(
+                            device=retrieved_k0.outcome_deltas.device
+                        )
+                        if batch_size > 1 and torch.equal(
+                            perm, torch.arange(batch_size, device=perm.device)
+                        ):
+                            perm = torch.roll(perm, shifts=1, dims=0)
+                        retrieved_k0 = RetrievedMemoryBatch(
+                            outcome_deltas=retrieved_k0.outcome_deltas.index_select(0, perm),
+                            weights=retrieved_k0.weights,
+                            valid_mask=retrieved_k0.valid_mask,
+                            max_similarity=retrieved_k0.max_similarity,
+                            mean_surprise=retrieved_k0.mean_surprise,
+                            retrieved_indices=retrieved_k0.retrieved_indices,
+                        )
 
         bridge_out = self.bridge(z_hat_base_0, retrieved_k0)
         z_hat_cur = bridge_out.z_hat_mem
