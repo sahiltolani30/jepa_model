@@ -1,0 +1,87 @@
+experiment_name: m3_minigrid_phase_a
+milestone: M3
+seed: 42
+m2_checkpoint_path: null
+counterfactual_index_path: null
+eval_seeds: [42, 43, 44]
+
+env:
+  backend: minigrid
+  env_id: MiniGrid-DoorKey-5x5-v0
+  max_steps: 100
+  include_goal: false
+  collect_diagnostics: false
+  action_repeat: 1
+
+model:
+  channels: [32, 64, 128, 128]
+  latent_dim: 128
+  predictor_hidden_dim: 128
+  action_embed_dim: 64
+  context_length: 4
+  include_goal: false
+  action_agnostic: false
+  normalize_features: true
+  target_grid_size: null
+
+loss:
+  prediction_horizon: 4
+  horizon_weights: null
+  huber_delta: 1.0
+  one_step_weight: 0.5
+  lambda_var: 0.0
+  lambda_cov: 0.0
+  variance_gamma: 1.0
+
+training:
+  batch_size: 32
+  learning_rate: 0.0003
+  weight_decay: 0.0001
+  ema_decay: 0.996
+  optimizer: adamw
+  grad_clip_norm: 1.0
+  num_steps: 600
+  val_every: 50
+  checkpoint_every: 200
+  val_fraction: 0.2
+  seed: 42
+  device: cpu
+  replay_dir: runs/m3_minigrid_phase_a/replay
+  output_dir: runs/m3_minigrid_phase_a
+  collect_episodes: 60
+  preprocessing_version: rgb_float01_v1
+
+memory:
+  capacity: 4096
+  key_grid_size: 2
+  value_grid_size: 2
+  tau_dedup: 0.97
+  tau_outcome_dedup: 0.95
+  tau_insert: 0.0
+  diversity_fraction: 0.25
+  eviction_weights: [1.0, 0.25, 0.5, 0.2]
+  allow_online_records: false
+  top_m: 4
+  sim_floor: 0.0
+  temperature: 0.1
+  w_state: 1.0
+  w_act: 0.25
+  w_surp: 0.10
+  w_rec: 0.05
+  lambda_exact: 0.7
+  require_exact_action: true
+  retrieval_scope: k0_only
+  allow_online_retrieval: false
+  allow_online_hit_updates: false
+  surprise_huber_delta: 1.0
+  surprise_ema_decay: 0.99
+  surprise_clip_z: 10.0
+  surprise_eps: 1.0e-6
+  num_heads: 4
+  mlp_hidden_dim: null
+  init_alpha_mem: 0.0
+  freeze_base_model: true
+  calibrate_on_val: true
+  calibration_key_grid_candidates: [2, 4]
+  calibration_sim_quantile: 0.90
+  calibration_outcome_quantile: 0.90
