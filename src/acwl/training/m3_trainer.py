@@ -5,9 +5,13 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import copy
 from dataclasses import dataclass
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import random
+import tempfile
 from typing import Any, Literal
 
 import numpy as np
@@ -945,6 +949,102 @@ class M3Trainer:
 
         return result
 
+    def save_resume_checkpoint(
+        self,
+        path: str | Path,
+        *,
+        train_rng: np.random.Generator | None = None,
+        seed: int = 0,
+        condition: str = "",
+        dataset_fingerprint: str = "",
+        config_hash: str = "",
+        git_commit: str = "",
+        overwrite: bool = False,
+    ) -> Path:
+        """Atomically save full M3 training-resumption state (weights, optimizer, scheduler, RNGs)."""
+        target = Path(path)
+        if target.exists() and not overwrite:
+            raise FileExistsError(f"Resume checkpoint already exists at {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        cpu_sd = {k: v.detach().cpu() for k, v in self.world_model.state_dict().items()}
+        payload: dict[str, Any] = {
+            "checkpoint_type": "m3_resume_v1",
+            "step": int(self.step),
+            "world_model_state_dict": cpu_sd,
+            "optimizer_state_dict": self.optimizer.state_dict(),
+            "scheduler_state_dict": (
+                self.scheduler.state_dict() if self.scheduler is not None else None
+            ),
+            "python_rng_state": random.getstate(),
+            "numpy_rng_state": np.random.get_state(),
+            "torch_rng_state": torch.get_rng_state(),
+            "cuda_rng_state": (
+                torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+            ),
+            "train_rng_state": (
+                train_rng.bit_generator.state if train_rng is not None else None
+            ),
+            "seed": int(seed),
+            "condition": str(condition),
+            "dataset_fingerprint": str(dataset_fingerprint),
+            "config_hash": str(config_hash),
+            "git_commit": str(git_commit),
+        }
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target.parent,
+                prefix=f".{target.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp_file:
+                tmp_path = Path(tmp_file.name)
+                torch.save(payload, tmp_file)
+                tmp_file.flush()
+                os.fsync(tmp_file.fileno())
+            os.replace(tmp_path, target)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+        return target.resolve()
+
+    def load_resume_checkpoint(
+        self,
+        path: str | Path,
+    ) -> tuple[dict[str, Any], np.random.Generator | None]:
+        """Restore full M3 training-resumption state (weights, optimizer, scheduler, step, RNGs)."""
+        src = Path(path)
+        if not src.exists():
+            raise FileNotFoundError(f"Resume checkpoint not found: {src}")
+        payload = torch.load(src, map_location="cpu", weights_only=False)
+        if not isinstance(payload, dict) or payload.get("checkpoint_type") != "m3_resume_v1":
+            raise ValueError(f"Invalid M3 resume checkpoint at {src}")
+
+        self.world_model.load_state_dict(payload["world_model_state_dict"], strict=True)
+        self.world_model.to(self.device)
+        self.optimizer.load_state_dict(payload["optimizer_state_dict"])
+        for state in self.optimizer.state.values():
+            for k, v in state.items():
+                if isinstance(v, torch.Tensor):
+                    state[k] = v.to(self.device)
+        if self.scheduler is not None and payload.get("scheduler_state_dict") is not None:
+            self.scheduler.load_state_dict(payload["scheduler_state_dict"])
+
+        self.step = validate_int(payload["step"], "step", min_value=0)
+        random.setstate(payload["python_rng_state"])
+        np.random.set_state(payload["numpy_rng_state"])
+        torch.set_rng_state(payload["torch_rng_state"])
+        if torch.cuda.is_available() and payload.get("cuda_rng_state") is not None:
+            torch.cuda.set_rng_state_all(payload["cuda_rng_state"])
+
+        restored_gen: np.random.Generator | None = None
+        if payload.get("train_rng_state") is not None:
+            restored_gen = np.random.default_rng()
+            restored_gen.bit_generator.state = payload["train_rng_state"]
+        return payload, restored_gen
+
     def train(
         self,
         train_sampler: M3ReplaySampler,
@@ -956,16 +1056,31 @@ class M3Trainer:
         checkpoint_every: int,
         seed: int,
         config_dict: dict[str, Any],
+        resume_from: str | Path | None = None,
+        condition: str = "",
+        dataset_fingerprint: str = "",
+        git_commit: str = "",
     ) -> list[dict[str, float]]:
-        """Run the Mode-1 M3 training loop with periodic validation, checkpointing, and JSONL logs."""
+        """Run the Mode-1 M3 training loop with periodic validation, resumable checkpointing, and JSONL logs."""
         total_steps = validate_int(num_steps, "num_steps", min_value=0)
         bsz = validate_int(batch_size, "batch_size", min_value=1)
         val_interval = validate_int(val_every, "val_every", min_value=0)
         ckpt_interval = validate_int(checkpoint_every, "checkpoint_every", min_value=0)
         resolved_seed = validate_int(seed, "seed", min_value=0)
+        cfg_hash = hashlib.sha256(
+            json.dumps(config_dict, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
 
-        seed_everything(resolved_seed)
-        train_rng = np.random.default_rng(resolved_seed + self.step)
+        if resume_from is not None:
+            _, restored_rng = self.load_resume_checkpoint(resume_from)
+            train_rng = (
+                restored_rng
+                if restored_rng is not None
+                else np.random.default_rng(resolved_seed + self.step)
+            )
+        else:
+            seed_everything(resolved_seed)
+            train_rng = np.random.default_rng(resolved_seed + self.step)
         history: list[dict[str, float]] = []
 
         metrics_path: Path | None = None
@@ -999,6 +1114,16 @@ class M3Trainer:
                     step_ckpt,
                     step=self.step,
                     config=config_dict,
+                    overwrite=True,
+                )
+                self.save_resume_checkpoint(
+                    ckpt_dir / "resume_latest.pt",
+                    train_rng=train_rng,
+                    seed=resolved_seed,
+                    condition=condition,
+                    dataset_fingerprint=dataset_fingerprint,
+                    config_hash=cfg_hash,
+                    git_commit=git_commit,
                     overwrite=True,
                 )
 

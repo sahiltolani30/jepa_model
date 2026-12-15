@@ -483,6 +483,8 @@ class EpisodicMemoryStore:
 
         self._size: int = 0
         self.logical_clock: int = 0
+        self.eviction_count: int = 0
+        self.duplicate_rejected_count: int = 0
 
         # Hot retrieval buffers on self.device (CPU or MPS).
         self._state_keys = torch.zeros(
@@ -1118,6 +1120,7 @@ class EpisodicMemoryStore:
 
         # Step 1: Duplicate (episode_key, step_id) rejection (always enforced, even with force_insert=True).
         if (ep_key, step_val) in self._seen_transitions:
+            self.duplicate_rejected_count += 1
             raise ValueError(
                 f"Transition (episode_key={ep_key}, step_id={step_val}) already exists in store"
             )
@@ -1319,6 +1322,7 @@ class EpisodicMemoryStore:
 
         for old_ep, old_step in self._slot_source_transitions[i_victim]:
             self._seen_transitions.pop((old_ep, old_step), None)
+        self.eviction_count += 1
 
         self._write_slot(
             i_victim,

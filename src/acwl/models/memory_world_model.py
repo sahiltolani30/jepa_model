@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
+import hashlib
 import os
 from pathlib import Path
 import tempfile
@@ -597,3 +598,58 @@ def load_m2_backbone(
     m3_model.base_model.requires_grad_(False)
     m3_model.base_model.eval()
     return payload
+
+
+def validate_m2_checkpoint(
+    ckpt_path: str | Path,
+    m3_model: MemoryAugmentedWorldModel,
+    *,
+    map_location: str | torch.device = "cpu",
+) -> dict[str, Any]:
+    """Load and verify every tensor, shape, finiteness, and freeze invariant of an M2 checkpoint."""
+    path = Path(ckpt_path)
+    payload = load_m2_backbone(path, m3_model, map_location=map_location)
+    wm_sd = payload["world_model_state_dict"]
+    model_sd = m3_model.base_model.state_dict()
+
+    missing = sorted(set(model_sd.keys()) - set(wm_sd.keys()))
+    unexpected = sorted(set(wm_sd.keys()) - set(model_sd.keys()))
+    all_finite = True
+    exact_match = len(missing) == 0 and len(unexpected) == 0
+    for key, expected_tensor in model_sd.items():
+        loaded_tensor = wm_sd[key].to(device=expected_tensor.device)
+        if tuple(loaded_tensor.shape) != tuple(expected_tensor.shape):
+            raise ValueError(
+                f"Shape mismatch for {key}: checkpoint {tuple(loaded_tensor.shape)} != model {tuple(expected_tensor.shape)}"
+            )
+        if loaded_tensor.is_floating_point() and not bool(torch.isfinite(loaded_tensor).all().item()):
+            all_finite = False
+        if not torch.equal(loaded_tensor, expected_tensor):
+            exact_match = False
+
+    if not all_finite:
+        raise ValueError(f"M2 checkpoint at {path} contains non-finite tensors")
+    if not exact_match:
+        raise RuntimeError(f"Loaded base_model parameters do not match checkpoint at {path}")
+
+    frozen = all(not p.requires_grad for p in m3_model.base_model.parameters())
+    eval_mode = not m3_model.base_model.training
+    if not frozen or not eval_mode:
+        raise RuntimeError(
+            f"base_model must be frozen (requires_grad=False) and eval(), got frozen={frozen}, eval={eval_mode}"
+        )
+
+    sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    return {
+        "checkpoint_path": str(path),
+        "sha256": sha256,
+        "step": int(payload.get("step", 0)),
+        "tensor_count": len(model_sd),
+        "missing_keys": missing,
+        "unexpected_keys": unexpected,
+        "all_finite": all_finite,
+        "exact_param_match": exact_match,
+        "base_model_frozen": frozen,
+        "base_model_eval_mode": eval_mode,
+        "config": payload.get("config"),
+    }
