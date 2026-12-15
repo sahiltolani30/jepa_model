@@ -12,7 +12,7 @@ import torch
 
 from acwl.config import M2LossConfig, M2ModelConfig, M2TrainingConfig, EnvConfig, M3ExperimentConfig, M3MemoryConfig
 from acwl.contracts.types import ActionSpaceSpec
-from acwl.data.storage import EpisodeKey
+from acwl.data.storage import EpisodeKey, EpisodeReplayStore
 from acwl.memory.episodic import EpisodicMemoryStore
 from acwl.memory.retriever import MemoryQueryMetadata, MemoryRetriever
 from acwl.models.memory_bridge import MemoryConditionedBridge
@@ -779,13 +779,62 @@ def test_r2_r3_calibration_trains_bridge_and_metrics_are_authentic(tmp_path: Pat
     )
     summary = run_m3_experiment(cfg, counterfactual_num_states=6)
 
-    # R10: 3-way split metadata persisted & disjoint
+    # R10: 3-way split metadata persisted & disjoint + counterfactual_3way_index.json consistency
     split_file = tmp_path / "out" / "split_membership.json"
     assert split_file.exists()
     split_data = json.loads(split_file.read_text(encoding="utf-8"))
     assert split_data["num_train_episodes"] > 0
     assert split_data["num_val_episodes"] > 0
     assert split_data["num_test_episodes"] > 0
+
+    cf3_file = tmp_path / "out" / "counterfactual_3way_index.json"
+    assert cf3_file.exists()
+    cf3 = json.loads(cf3_file.read_text(encoding="utf-8"))
+    tr_eps = {tuple(k) for k in cf3["train_episode_keys"]}
+    va_eps = {tuple(k) for k in cf3["val_episode_keys"]}
+    te_eps = {tuple(k) for k in cf3["test_episode_keys"]}
+    assert tr_eps and va_eps and te_eps
+    assert tr_eps.isdisjoint(va_eps) and tr_eps.isdisjoint(te_eps) and va_eps.isdisjoint(te_eps)
+    ep_to_split = {
+        **{k: "train" for k in tr_eps},
+        **{k: "val" for k in va_eps},
+        **{k: "test" for k in te_eps},
+    }
+
+    tr_states = set(cf3["train_starting_state_ids"])
+    va_states = set(cf3["val_starting_state_ids"])
+    te_states = set(cf3["test_starting_state_ids"])
+    assert tr_states and va_states and te_states
+    assert tr_states.isdisjoint(va_states) and tr_states.isdisjoint(te_states) and va_states.isdisjoint(te_states)
+    state_to_split = {
+        **{s: "train" for s in tr_states},
+        **{s: "val" for s in va_states},
+        **{s: "test" for s in te_states},
+    }
+
+    flat_by_ep: dict[tuple[str, str, int], tuple[str, str]] = {}
+    for sample in cf3["samples"]:
+        ep_k = (sample["env_id"], sample["run_id"], int(sample["episode_id"]))
+        sid = sample["starting_state_id"]
+        sp = sample["split"]
+        assert sp in {"train", "val", "test"}
+        assert ep_to_split[ep_k] == sp
+        assert state_to_split[sid] == sp
+        flat_by_ep[ep_k] = (sid, sp)
+
+    assert len(cf3["groups"]) == len(state_to_split)
+    seen_nested_eps: set[tuple[str, str, int]] = set()
+    for grp in cf3["groups"]:
+        g_sid = grp["starting_state_id"]
+        g_sp = grp["split"]
+        assert state_to_split[g_sid] == g_sp
+        for nested in grp["samples"]:
+            n_ep = (nested["env_id"], nested["run_id"], int(nested["episode_id"]))
+            assert nested["starting_state_id"] == g_sid
+            assert nested["split"] == g_sp
+            assert flat_by_ep[n_ep] == (g_sid, g_sp)
+            seen_nested_eps.add(n_ep)
+    assert seen_nested_eps == set(flat_by_ep.keys())
 
     # R2: calibration trained bridge and evaluated all grid combinations
     cal = summary["calibration"]
@@ -804,3 +853,157 @@ def test_r2_r3_calibration_trains_bridge_and_metrics_are_authentic(tmp_path: Pat
         assert not math.isclose(
             surp["distinct_outcome_top1"], surp["val_retrieval_hit_rate"], abs_tol=1e-12
         )
+
+
+def test_r3_counterfactual_ranking_uses_only_anchor_and_verifies_context(
+    tmp_path: Path,
+) -> None:
+    def _frame(v: int) -> np.ndarray:
+        arr = np.zeros((32, 32, 3), dtype=np.uint8)
+        arr[..., 0] = v % 256
+        arr[..., 1] = (v * 3 + 5) % 256
+        arr[..., 2] = (v * 7 + 11) % 256
+        return arr
+
+    replay_dir = tmp_path / "cf_anchor_replay"
+    store = EpisodeReplayStore(replay_dir)
+    env_id = "E"
+    run_id = "cf"
+
+    # Two branches from same starting_state_id="s_anchor", identical prefix (step 0 -> step 1),
+    # diverging at anchor_step_id=1 (action 0 vs action 1), then different continuations at steps 2 & 3!
+    f_prefix0 = _frame(10)
+    f_s0 = _frame(20)
+    branches = [
+        (0, 0, _frame(50), [(2, _frame(100)), (3, _frame(110))]),
+        (1, 1, _frame(150), [(3, _frame(200)), (2, _frame(210))]),
+    ]
+    for ep_id, anchor_act, anchor_next_frame, cont_steps in branches:
+        # Step 0: prefix transition (identical across both branches)
+        store.add_transition(
+            env_id=env_id,
+            run_id=run_id,
+            episode_id=ep_id,
+            step_id=0,
+            seed=42,
+            obs_rgb=f_prefix0,
+            next_obs_rgb=f_s0,
+            action_native=2,
+            action_token=2,
+            action_repeat=1,
+            reward=0.0,
+            terminated=False,
+            truncated=False,
+        )
+        # Step 1: intervention anchor transition (diverging action & outcome)
+        store.add_transition(
+            env_id=env_id,
+            run_id=run_id,
+            episode_id=ep_id,
+            step_id=1,
+            seed=42,
+            obs_rgb=f_s0,
+            next_obs_rgb=anchor_next_frame,
+            action_native=anchor_act,
+            action_token=anchor_act,
+            action_repeat=1,
+            reward=0.0,
+            terminated=False,
+            truncated=False,
+        )
+        # Steps 2..3: different continuation actions & outcomes
+        cur_obs = anchor_next_frame
+        for step_offset, (c_act, c_next) in enumerate(cont_steps, start=2):
+            store.add_transition(
+                env_id=env_id,
+                run_id=run_id,
+                episode_id=ep_id,
+                step_id=step_offset,
+                seed=42,
+                obs_rgb=cur_obs,
+                next_obs_rgb=c_next,
+                action_native=c_act,
+                action_token=c_act,
+                action_repeat=1,
+                reward=0.0,
+                terminated=(step_offset == 3),
+                truncated=False,
+            )
+            cur_obs = c_next
+
+    spec = ActionSpaceSpec(
+        space_type="Discrete",
+        n=4,
+        action_names=("left", "right", "forward", "toggle"),
+    )
+    model = WorldModel.from_action_space_spec(
+        spec,
+        channels=(8, 16, 32, 32),
+        latent_dim=32,
+        predictor_hidden_dim=32,
+        action_embed_dim=16,
+    )
+
+    ep0: EpisodeKey = (env_id, run_id, 0)
+    ep1: EpisodeKey = (env_id, run_id, 1)
+
+    # 1) With anchor_step_by_episode={ep0: 1, ep1: 1}: ONLY the 2 anchor transitions contribute!
+    sampler_with_anchor = M3ReplaySampler(
+        store,
+        context_length=2,
+        horizon=1,
+        split_tag="test",
+        episode_keys=(ep0, ep1),
+        starting_state_id_by_episode={ep0: "s_anchor", ep1: "s_anchor"},
+        anchor_step_by_episode={ep0: 1, ep1: 1},
+    )
+    res_anchor = evaluate_counterfactual_ranking(model, sampler_with_anchor)
+    assert res_anchor["distinct_outcome_available"] == 1.0
+    assert res_anchor["distinct_outcome_probes"] == 2.0
+    assert res_anchor["distinct_outcome_chance"] == pytest.approx(0.5)
+    assert math.isfinite(res_anchor["distinct_outcome_top1"])
+
+    # 2) Without anchor metadata: MUST NOT silently group non-anchor transitions by starting_state_id!
+    sampler_no_anchor = M3ReplaySampler(
+        store,
+        context_length=2,
+        horizon=1,
+        split_tag="test",
+        episode_keys=(ep0, ep1),
+        starting_state_id_by_episode={ep0: "s_anchor", ep1: "s_anchor"},
+    )
+    res_no_anchor = evaluate_counterfactual_ranking(model, sampler_no_anchor)
+    assert res_no_anchor["distinct_outcome_available"] == 0.0
+    assert res_no_anchor["distinct_outcome_probes"] == 0.0
+    assert math.isnan(res_no_anchor["distinct_outcome_top1"])
+    assert math.isnan(res_no_anchor["distinct_outcome_chance"])
+
+    # 3) Inconsistent starting context across branches sharing starting_state_id MUST fail loudly!
+    bad_store = EpisodeReplayStore(tmp_path / "cf_bad_ctx_replay")
+    for ep_id, ctx_val, act_val, next_val in ((0, 10, 0, 50), (1, 99, 1, 150)):
+        bad_store.add_transition(
+            env_id=env_id,
+            run_id=run_id,
+            episode_id=ep_id,
+            step_id=0,
+            seed=42,
+            obs_rgb=_frame(ctx_val),
+            next_obs_rgb=_frame(next_val),
+            action_native=act_val,
+            action_token=act_val,
+            action_repeat=1,
+            reward=0.0,
+            terminated=True,
+            truncated=False,
+        )
+    bad_sampler = M3ReplaySampler(
+        bad_store,
+        context_length=1,
+        horizon=1,
+        split_tag="test",
+        episode_keys=(ep0, ep1),
+        starting_state_id_by_episode={ep0: "s_bad", ep1: "s_bad"},
+        anchor_step_by_episode={ep0: 0, ep1: 0},
+    )
+    with pytest.raises(ValueError, match="Inconsistent starting context"):
+        evaluate_counterfactual_ranking(model, bad_sampler)

@@ -284,7 +284,7 @@ class CounterfactualSample:
     """One counterfactual branch from ``starting_state_id`` executing ``action`` at ``s_0``."""
 
     starting_state_id: str
-    split: Literal["train", "val"]
+    split: Literal["train", "val", "test"]
     env_id: str
     run_id: str
     episode_id: int
@@ -315,8 +315,8 @@ class CounterfactualSample:
 
     def __post_init__(self) -> None:
         _validate_non_empty_str(self.starting_state_id, "starting_state_id")
-        if self.split not in ("train", "val"):
-            raise ValueError(f"split must be 'train' or 'val', got {self.split!r}")
+        if self.split not in ("train", "val", "test"):
+            raise ValueError(f"split must be 'train', 'val', or 'test', got {self.split!r}")
         _validate_non_empty_str(self.env_id, "env_id")
         _validate_non_empty_str(self.run_id, "run_id")
         object.__setattr__(
@@ -451,7 +451,7 @@ class CounterfactualStateGroup:
     """Complete set of counterfactual action branches originating from one ``s_0``."""
 
     starting_state_id: str
-    split: Literal["train", "val"]
+    split: Literal["train", "val", "test"]
     env_id: str
     seed: int
     prefix_actions: tuple[int, ...]

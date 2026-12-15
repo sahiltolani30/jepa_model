@@ -14,6 +14,7 @@ import torch
 from acwl.data.storage import EpisodeKey, EpisodeReplayStore, _validate_positive_int
 from acwl.memory.ops import (
     validate_episode_key,
+    validate_int,
     validate_non_empty_str,
     validate_optional_non_empty_str,
 )
@@ -41,6 +42,7 @@ class M3SequenceBatch:
     target_obs_frame_ids: tuple[tuple[str, ...], ...]
     starting_state_ids: tuple[str | None, ...]
     split_tag: Literal["train", "val", "test"]
+    counterfactual_anchor_steps: tuple[int | None, ...] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.split_tag, str):
@@ -247,6 +249,21 @@ class M3SequenceBatch:
             )
         for b_idx, sid in enumerate(self.starting_state_ids):
             validate_optional_non_empty_str(sid, f"starting_state_ids[{b_idx}]")
+        if self.counterfactual_anchor_steps is not None:
+            if (
+                not isinstance(self.counterfactual_anchor_steps, tuple)
+                or len(self.counterfactual_anchor_steps) != bsz
+            ):
+                raise ValueError(
+                    f"counterfactual_anchor_steps must be a tuple of length {bsz} or None"
+                )
+            for b_idx, anchor_step in enumerate(self.counterfactual_anchor_steps):
+                if anchor_step is not None:
+                    validate_int(
+                        anchor_step,
+                        f"counterfactual_anchor_steps[{b_idx}]",
+                        min_value=0,
+                    )
 
     def to(self, device: torch.device | str) -> M3SequenceBatch:
         """Move all tensor fields of the batch to ``device``."""
@@ -269,6 +286,7 @@ class M3SequenceBatch:
             target_obs_frame_ids=self.target_obs_frame_ids,
             starting_state_ids=self.starting_state_ids,
             split_tag=self.split_tag,
+            counterfactual_anchor_steps=self.counterfactual_anchor_steps,
         )
 
     def to_query_metadata(self, *, for_training: bool) -> MemoryQueryMetadata:
@@ -315,10 +333,10 @@ class _M3AnchorRef:
     pos: int
 
 
-def _load_counterfactual_index_mapping(
+def _load_counterfactual_index_metadata(
     index_path: str | Path,
-) -> tuple[dict[EpisodeKey, str], dict[EpisodeKey, str]]:
-    """Load ``episode_key -> (starting_state_id, split)`` from counterfactual_index.json."""
+) -> tuple[dict[EpisodeKey, str], dict[EpisodeKey, str], dict[EpisodeKey, int]]:
+    """Load ``episode_key -> (starting_state_id, split, anchor_step_id)`` from counterfactual index."""
     path = Path(index_path)
     if not path.exists():
         raise FileNotFoundError(f"Counterfactual index not found: {path}")
@@ -329,6 +347,7 @@ def _load_counterfactual_index_mapping(
         )
     sid_by_ep: dict[EpisodeKey, str] = {}
     split_by_ep: dict[EpisodeKey, str] = {}
+    anchor_by_ep: dict[EpisodeKey, int] = {}
     for idx, sample in enumerate(payload["samples"]):
         if not isinstance(sample, dict):
             raise ValueError(f"samples[{idx}] in {path} must be a dict")
@@ -347,12 +366,28 @@ def _load_counterfactual_index_mapping(
             sample.get("starting_state_id"), f"samples[{idx}].starting_state_id"
         )
         split = validate_non_empty_str(sample.get("split"), f"samples[{idx}].split")
-        if ep in sid_by_ep and (sid_by_ep[ep] != sid or split_by_ep[ep] != split):
+        anchor_step = validate_int(
+            sample.get("anchor_step_id"), f"samples[{idx}].anchor_step_id", min_value=0
+        )
+        if ep in sid_by_ep and (
+            sid_by_ep[ep] != sid
+            or split_by_ep[ep] != split
+            or anchor_by_ep[ep] != anchor_step
+        ):
             raise ValueError(
                 f"Conflicting counterfactual index metadata for episode {ep}"
             )
         sid_by_ep[ep] = sid
         split_by_ep[ep] = split
+        anchor_by_ep[ep] = anchor_step
+    return sid_by_ep, split_by_ep, anchor_by_ep
+
+
+def _load_counterfactual_index_mapping(
+    index_path: str | Path,
+) -> tuple[dict[EpisodeKey, str], dict[EpisodeKey, str]]:
+    """Load ``episode_key -> (starting_state_id, split)`` from counterfactual_index.json."""
+    sid_by_ep, split_by_ep, _ = _load_counterfactual_index_metadata(index_path)
     return sid_by_ep, split_by_ep
 
 
@@ -372,6 +407,7 @@ class M3ReplaySampler:
         run_id: str | None = None,
         counterfactual_index_path: str | Path | None = None,
         starting_state_id_by_episode: Mapping[EpisodeKey, str] | None = None,
+        anchor_step_by_episode: Mapping[EpisodeKey, int] | None = None,
     ) -> None:
         if not isinstance(store, EpisodeReplayStore):
             raise TypeError(
@@ -442,8 +478,9 @@ class M3ReplaySampler:
         )
 
         sid_map: dict[EpisodeKey, str] = {}
+        anchor_map: dict[EpisodeKey, int] = {}
         if counterfactual_index_path is not None:
-            cf_sid_by_ep, cf_split_by_ep = _load_counterfactual_index_mapping(
+            cf_sid_by_ep, cf_split_by_ep, cf_anchor_by_ep = _load_counterfactual_index_metadata(
                 counterfactual_index_path
             )
             for ep_key in sorted(covered_eps):
@@ -455,6 +492,8 @@ class M3ReplaySampler:
                     )
                 if ep_key in cf_sid_by_ep:
                     sid_map[ep_key] = cf_sid_by_ep[ep_key]
+                if ep_key in cf_anchor_by_ep:
+                    anchor_map[ep_key] = cf_anchor_by_ep[ep_key]
 
         if starting_state_id_by_episode is not None:
             if not isinstance(starting_state_id_by_episode, Mapping):
@@ -473,7 +512,33 @@ class M3ReplaySampler:
                     )
                 sid_map[ep] = sid
 
+        if anchor_step_by_episode is not None:
+            if not isinstance(anchor_step_by_episode, Mapping):
+                raise TypeError(
+                    "anchor_step_by_episode must be a Mapping[EpisodeKey, int] or None"
+                )
+            for raw_ep, raw_anchor in anchor_step_by_episode.items():
+                ep = validate_episode_key(raw_ep, "anchor_step_by_episode key")
+                anc = validate_int(
+                    raw_anchor, f"anchor_step_by_episode[{ep!r}]", min_value=0
+                )
+                if ep in anchor_map and anchor_map[ep] != anc:
+                    raise ValueError(
+                        f"Conflicting anchor_step_id for {ep}: "
+                        f"counterfactual index has {anchor_map[ep]}, mapping has {anc}"
+                    )
+                anchor_map[ep] = anc
+
         self._starting_state_id_by_episode: dict[EpisodeKey, str] = sid_map
+        self._anchor_step_by_episode: dict[EpisodeKey, int] = anchor_map
+
+    @property
+    def starting_state_id_by_episode(self) -> dict[EpisodeKey, str]:
+        return dict(self._starting_state_id_by_episode)
+
+    @property
+    def anchor_step_by_episode(self) -> dict[EpisodeKey, int]:
+        return dict(self._anchor_step_by_episode)
 
     @property
     def context_length(self) -> int:
@@ -519,6 +584,7 @@ class M3ReplaySampler:
         ctx_frame_ids: list[tuple[str, ...]] = []
         tgt_frame_ids: list[tuple[str, ...]] = []
         starting_sids: list[str | None] = []
+        cf_anchors: list[int | None] = []
 
         meta_records = self._store._meta_records
 
@@ -529,6 +595,9 @@ class M3ReplaySampler:
             ep_keys.append(ref.episode_key)
             starting_sids.append(
                 self._starting_state_id_by_episode.get(ref.episode_key, None)
+            )
+            cf_anchors.append(
+                self._anchor_step_by_episode.get(ref.episode_key, None)
             )
 
             ctx_fids = [""] * k
@@ -591,6 +660,7 @@ class M3ReplaySampler:
             target_obs_frame_ids=tuple(tgt_frame_ids),
             starting_state_ids=tuple(starting_sids),
             split_tag=self._split_tag,
+            counterfactual_anchor_steps=tuple(cf_anchors),
         )
 
     @staticmethod

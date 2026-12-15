@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import copy
 from dataclasses import dataclass
 import json
@@ -1146,6 +1146,8 @@ def evaluate_counterfactual_ranking(
     model: WorldModel | MemoryAugmentedWorldModel,
     eval_sampler: Any,
     *,
+    anchor_step_by_episode: Mapping[EpisodeKey, int] | None = None,
+    starting_state_id_by_episode: Mapping[EpisodeKey, str] | None = None,
     batch_size: int = 32,
     eval_seed: int = 0,
     normalize_features: bool = True,
@@ -1154,11 +1156,37 @@ def evaluate_counterfactual_ranking(
     min_outcome_diff: float = 1e-6,
     device: str | torch.device = "cpu",
 ) -> dict[str, float]:
-    """Compute genuine counterfactual action-outcome top-1 ranking accuracy (R3)."""
+    """Compute genuine counterfactual action-outcome top-1 ranking accuracy at anchor steps only (R3)."""
     dev = canonical_device(device)
+    sampler_anchors = getattr(eval_sampler, "anchor_step_by_episode", None)
+    eff_anchors: Mapping[EpisodeKey, int] | None = (
+        anchor_step_by_episode
+        if anchor_step_by_episode is not None
+        else (sampler_anchors if isinstance(sampler_anchors, Mapping) else None)
+    )
+    sampler_sids = getattr(eval_sampler, "starting_state_id_by_episode", None)
+    eff_sids: Mapping[EpisodeKey, str] | None = (
+        starting_state_id_by_episode
+        if starting_state_id_by_episode is not None
+        else (sampler_sids if isinstance(sampler_sids, Mapping) else None)
+    )
+
     was_training = model.training
     model.eval()
-    grouped: dict[str, dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = {}
+    grouped: dict[
+        str,
+        dict[
+            int,
+            tuple[
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+                torch.Tensor,
+            ],
+        ],
+    ] = {}
     try:
         for batch in eval_sampler.iter_batches(batch_size, shuffle=False):
             batch_dev = batch.to(dev)
@@ -1167,23 +1195,48 @@ def evaluate_counterfactual_ranking(
             )
             valid_cpu = batch_dev.valid_mask[:, 0].detach().cpu().tolist()
             actions_cpu = batch_dev.rollout_actions[:, 0].detach().cpu().tolist()
+            step_0_cpu = batch_dev.step_ids[:, 0].detach().cpu().tolist()
+            ep_keys = getattr(batch_dev, "episode_keys", None)
             start_ids = getattr(batch_dev, "starting_state_ids", None)
-            if start_ids is None:
-                continue
+            batch_anchors = getattr(batch_dev, "counterfactual_anchor_steps", None)
+
             for i, is_valid in enumerate(valid_cpu):
                 if not is_valid:
                     continue
-                s_id = start_ids[i]
+                ep_key = ep_keys[i] if ep_keys is not None else None
+                anchor_step: int | None = None
+                if batch_anchors is not None:
+                    anchor_step = batch_anchors[i]
+                elif eff_anchors is not None and ep_key is not None:
+                    anchor_step = eff_anchors.get(ep_key)
+
+                # Never fall back to non-anchor transitions when anchor metadata is absent.
+                if anchor_step is None:
+                    continue
+                if int(step_0_cpu[i]) != int(anchor_step):
+                    continue
+
+                s_id: str | None = None
+                if start_ids is not None:
+                    s_id = start_ids[i]
+                elif eff_sids is not None and ep_key is not None:
+                    s_id = eff_sids.get(ep_key)
                 if s_id is None:
                     continue
+
                 act = int(actions_cpu[i])
-                grouped.setdefault(s_id, {}).setdefault(
-                    act,
-                    (
-                        pred_0[i].detach().cpu(),
-                        tgt_0[i].detach().cpu(),
-                        batch_dev.target_obs[i, 0].detach().cpu(),
-                    ),
+                state_map = grouped.setdefault(s_id, {})
+                if act in state_map:
+                    raise ValueError(
+                        f"Duplicate intervention-anchor branch for starting_state_id={s_id!r}, action={act}"
+                    )
+                state_map[act] = (
+                    pred_0[i].detach().cpu(),
+                    tgt_0[i].detach().cpu(),
+                    batch_dev.target_obs[i, 0].detach().cpu(),
+                    batch_dev.context_obs[i].detach().cpu(),
+                    batch_dev.context_mask[i].detach().cpu(),
+                    batch_dev.context_actions[i].detach().cpu(),
                 )
     finally:
         model.train(was_training)
@@ -1196,6 +1249,32 @@ def evaluate_counterfactual_ranking(
         if len(actions_map) < 2:
             continue
         act_keys = sorted(actions_map.keys())
+
+        # Verify all candidate branches share the exact same starting observation/context.
+        ref_ctx_obs = actions_map[act_keys[0]][3]
+        ref_ctx_mask = actions_map[act_keys[0]][4]
+        ref_ctx_act = actions_map[act_keys[0]][5]
+        valid_ctx_act = (
+            ref_ctx_mask[:-1] & ref_ctx_mask[1:]
+            if ref_ctx_act.numel() > 0
+            else None
+        )
+        for a in act_keys[1:]:
+            _, _, _, ctx_obs_a, ctx_mask_a, ctx_act_a = actions_map[a]
+            if not torch.equal(ctx_mask_a, ref_ctx_mask):
+                raise ValueError(
+                    f"Inconsistent starting context_mask across counterfactual branches for starting_state_id={s_id!r}"
+                )
+            if not torch.equal(ctx_obs_a[ctx_mask_a], ref_ctx_obs[ref_ctx_mask]):
+                raise ValueError(
+                    f"Inconsistent starting context_obs across counterfactual branches for starting_state_id={s_id!r}"
+                )
+            if valid_ctx_act is not None and bool(valid_ctx_act.any().item()):
+                if not torch.equal(ctx_act_a[valid_ctx_act], ref_ctx_act[valid_ctx_act]):
+                    raise ValueError(
+                        f"Inconsistent starting context_actions across counterfactual branches for starting_state_id={s_id!r}"
+                    )
+
         obs_stack = torch.stack([actions_map[a][2] for a in act_keys], dim=0)
         # Check if at least two actions produce genuinely distinct outcome frames.
         max_pair_diff = 0.0

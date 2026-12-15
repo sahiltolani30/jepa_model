@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import argparse
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import json
 import logging
 import math
@@ -614,11 +614,26 @@ def run_m3_experiment(
         if cf_index_path is not None:
             cf_raw = json.loads(cf_index_path.read_text(encoding="utf-8"))
             if isinstance(cf_raw, dict) and isinstance(cf_raw.get("samples"), list):
-                train_set = set(train_keys)
-                val_set = set(val_keys)
-                test_set = set(test_keys)
-                updated_samples = []
-                for sample in cf_raw["samples"]:
+                ep_to_split: dict[EpisodeKey, Literal["train", "val", "test"]] = {}
+                for k in train_keys:
+                    ep_to_split[k] = "train"
+                for k in val_keys:
+                    ep_to_split[k] = "val"
+                for k in test_keys:
+                    ep_to_split[k] = "test"
+
+                state_to_split: dict[str, Literal["train", "val", "test"]] = {}
+                for s_id in split_state_meta["train_starting_state_ids"]:
+                    state_to_split[s_id] = "train"
+                for s_id in split_state_meta["val_starting_state_ids"]:
+                    state_to_split[s_id] = "val"
+                for s_id in split_state_meta["test_starting_state_ids"]:
+                    state_to_split[s_id] = "test"
+
+                def _rewrite_sample_split(
+                    sample: Mapping[str, Any],
+                    expected_sid: str | None = None,
+                ) -> tuple[dict[str, Any], EpisodeKey, str, Literal["train", "val", "test"]]:
                     s_copy = dict(sample)
                     if "episode_key" in s_copy:
                         rk = s_copy["episode_key"]
@@ -629,21 +644,76 @@ def run_m3_experiment(
                             str(s_copy["run_id"]),
                             int(s_copy["episode_id"]),
                         )
-                    if ep_k in train_set:
-                        s_copy["split"] = "train"
-                    elif ep_k in val_set:
-                        s_copy["split"] = "val"
-                    elif ep_k in test_set:
-                        s_copy["split"] = "test"
+                    if ep_k not in ep_to_split:
+                        raise ValueError(
+                            f"Counterfactual sample episode {ep_k} missing from 3-way split assignment"
+                        )
+                    assigned_split = ep_to_split[ep_k]
+                    s_id_val = str(s_copy["starting_state_id"])
+                    if expected_sid is not None and s_id_val != expected_sid:
+                        raise ValueError(
+                            f"Nested sample starting_state_id ({s_id_val!r}) != group starting_state_id ({expected_sid!r})"
+                        )
+                    if state_to_split and state_to_split.get(s_id_val) != assigned_split:
+                        raise ValueError(
+                            f"Counterfactual state/episode split mismatch for {ep_k} ({s_id_val!r})"
+                        )
+                    s_copy["split"] = assigned_split
+                    return s_copy, ep_k, s_id_val, assigned_split
+
+                flat_meta_by_ep: dict[EpisodeKey, tuple[str, Literal["train", "val", "test"]]] = {}
+                updated_samples = []
+                for sample in cf_raw["samples"]:
+                    s_copy, ep_k, s_id_val, assigned_split = _rewrite_sample_split(sample)
+                    flat_meta_by_ep[ep_k] = (s_id_val, assigned_split)
                     updated_samples.append(s_copy)
+
+                updated_groups = []
+                if isinstance(cf_raw.get("groups"), list):
+                    for grp in cf_raw["groups"]:
+                        g_copy = dict(grp)
+                        g_sid = str(g_copy["starting_state_id"])
+                        g_split: Literal["train", "val", "test"] | None = state_to_split.get(g_sid)
+                        nested_updated = []
+                        for nested in g_copy.get("samples", []):
+                            n_copy, ep_k, n_sid, n_split = _rewrite_sample_split(
+                                nested, expected_sid=g_sid
+                            )
+                            if g_split is None:
+                                g_split = n_split
+                            elif g_split != n_split:
+                                raise ValueError(
+                                    f"Inconsistent nested sample split {n_split!r} vs group split {g_split!r}"
+                                )
+                            if ep_k not in flat_meta_by_ep or flat_meta_by_ep[ep_k] != (n_sid, n_split):
+                                raise ValueError(
+                                    f"Nested sample {ep_k} disagrees with flat samples list"
+                                )
+                            nested_updated.append(n_copy)
+                        if g_split is None:
+                            raise ValueError(
+                                f"Cannot determine 3-way split for counterfactual group {g_sid!r}"
+                            )
+                        g_copy["split"] = g_split
+                        g_copy["samples"] = nested_updated
+                        updated_groups.append(g_copy)
+
                 cf_3way = dict(cf_raw)
                 cf_3way["samples"] = updated_samples
+                if isinstance(cf_raw.get("groups"), list):
+                    cf_3way["groups"] = updated_groups
                 cf_3way["train_episode_keys"] = [list(k) for k in train_keys]
                 cf_3way["val_episode_keys"] = [list(k) for k in val_keys]
                 cf_3way["test_episode_keys"] = [list(k) for k in test_keys]
                 cf_3way["train_starting_state_ids"] = split_state_meta["train_starting_state_ids"]
                 cf_3way["val_starting_state_ids"] = split_state_meta["val_starting_state_ids"]
                 cf_3way["test_starting_state_ids"] = split_state_meta["test_starting_state_ids"]
+                if "num_train_states" in cf_3way:
+                    cf_3way["num_train_states"] = len(split_state_meta["train_starting_state_ids"])
+                if "num_val_states" in cf_3way:
+                    cf_3way["num_val_states"] = len(split_state_meta["val_starting_state_ids"])
+                if "num_test_states" in cf_3way or split_state_meta["test_starting_state_ids"]:
+                    cf_3way["num_test_states"] = len(split_state_meta["test_starting_state_ids"])
                 effective_cf_index_path = output_dir / "counterfactual_3way_index.json"
                 effective_cf_index_path.write_text(
                     json.dumps(cf_3way, indent=2, sort_keys=True),
@@ -1051,6 +1121,8 @@ def run_m3_experiment(
                     cf_res = evaluate_counterfactual_ranking(
                         cond_model,
                         cond_sampler,
+                        anchor_step_by_episode=test_sampler.anchor_step_by_episode,
+                        starting_state_id_by_episode=test_sampler.starting_state_id_by_episode,
                         batch_size=config.training.batch_size,
                         eval_seed=eval_seed,
                         normalize_features=config.model.normalize_features,
